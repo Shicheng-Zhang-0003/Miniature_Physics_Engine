@@ -27,7 +27,8 @@ if (!scene_ensure_pool_capacity (count)) {
     return 0;
 }
 
-if (count > object_capacity) {count = object_capacity;} for (int i = 0; i < count; i++) {
+if (count > object_capacity) {count = object_capacity;} int loaded_count = 0; /* A3_PATCH_42_CRITICAL_LIFECYCLE */
+for (int i = 0; i < count; i++) {
         rigidbody temp;
         int32_t type_int, static_int;
         if (!read_int (f, &type_int)) break;
@@ -55,12 +56,17 @@ if (count > object_capacity) {count = object_capacity;} for (int i = 0; i < coun
         obj_per_scene [i].friction_static = temp.friction_static;
         obj_per_scene [i].friction_kinetic = temp.friction_kinetic;
         obj_per_scene [i].static_state = temp.static_state;
-        if (obj_per_scene [i].static_state) { obj_per_scene [i].inverse_mass = 0.0f; }
+        /* A3_PATCH_43_NAN_STATIC_HARDENING */
+if (obj_per_scene [i].static_state) {rigidbody_set_static (&obj_per_scene [i], true);}
+else {rigidbody_set_static (&obj_per_scene [i], false);}
+rigidbody_sanitize (&obj_per_scene [i]);
         rigidbody_update_axes (&obj_per_scene [i]);
+rigidbody_sanitize (&obj_per_scene [i]); /* A3_PATCH_47_NAN_SANITIZATION */
         /* A3_PATCH_06_STABLE_IDS_LOAD */
         obj_per_scene [i].object_id = scene_allocate_object_id ();
         obj_per_scene [i].object_generation = 1;
-    } object_count = count;
+    loaded_count++;
+} object_count = loaded_count; /* A3_PATCH_42_CRITICAL_LIFECYCLE */
     fclose (f);
     return 1;
 }
