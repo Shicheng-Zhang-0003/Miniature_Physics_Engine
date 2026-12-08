@@ -140,7 +140,9 @@ parallelism remains future work.
   has no Composite page — both pages' digit keys are routed);
   `composite.max_parts` is likewise GUI-unreachable (TUI `export` or
   `engine.cfg` reach it). Scene save/load now round-trip hulls through v203;
-  mesh import and arbitrary point clouds remain out of scope.
+  hull bodies can be restamped in place (`physics_world_restamp_hull`, same
+  catalog kind, mass preserved, pool/inertia/radius/semi-axes rebuilt through
+  the spawn path); mesh import and arbitrary point clouds remain out of scope.
 - **Joint UI/persistence scope:** solver supports spring/revolute/fixed/
   prismatic/distance/rope; menus create springs (+revolutes in TUI scenes);
   v200 persists springs + all five constraint types. In-engine creation UI
