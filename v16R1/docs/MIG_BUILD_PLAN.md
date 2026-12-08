@@ -3130,6 +3130,17 @@ Ledger (new entries get a line, never an edit of a past line):
   covers 17 and 64 parts (pool/body counts, mass, COM framing, zero
   clamps).
 
+- 2026-12-08 — HULL RESTAMP (post-closeout): `physics_world_restamp_hull`
+  resizes a spawned catalog hull in place (same kind, mass preserved).
+  Spawn and restamp now share `mpe_hull_catalog_build` (builders +
+  mesh_props + COM rebase + bound), so restamp geometry/inertia match a
+  fresh spawn at the new sizes exactly; refusals mutate nothing (bad
+  id/sizes/slice/bound). The 2026-11-15 "hulls are still un-resizable"
+  KNOWN NEXT above is closed by this brick; pinned inside
+  `mig_hull_spawn` (prism closed forms at s=4,h=1 + ellipsoid
+  semi-axes/inertia-vs-fresh-spawn + refusal battery). Suite 120/118+2
+  green, strict-gcc green.
+
 ## §10 Definition of done for v16S (the cut checklist)
 
 All gates green at the final floor; policy amendment committed; release

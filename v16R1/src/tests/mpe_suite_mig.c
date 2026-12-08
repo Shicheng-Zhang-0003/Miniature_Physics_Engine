@@ -4152,7 +4152,68 @@ int mpe_t_mig_hull_spawn (void) {
         MPE_CHECK (&t, physics_world_add_hull (&w1, mpe_hull_shape_pyr3, 1.0e-3, 1.0e-3, 1.0f, p0) == -1);
         MPE_CHECK (&t, physics_world_add_hull (&w1, mpe_hull_shape_prism, 1.0e300, 1.0e300, 1.0f, p0) == -1);
         MPE_CHECK (&t, w1.body_count == nb && w1.hull_vert_count == nv && w1.hull_face_count == nf);
+        /* Restamp in place (same kind, mass preserved): prism s=4,h=1,m=3
+         * -> Ixx=Iyy=m(h2/12+s2/24)=2.25, Izz=m*s2/12=4.0; size stamps and
+         * the pool bound follow the new sizes. Refusals mutate nothing. */
+        {
+            const uint32_t prism_id = h1 -> object_id;
+            MPE_CHECK (&t, physics_world_restamp_hull (&w1, prism_id, 4.0, 1.0) == 0);
+            MPE_CHECK_NEAR (&t, h1 -> hull_size_s, 4.0f, 1e-6f, "restamp size_s");
+            MPE_CHECK_NEAR (&t, h1 -> hull_size_h, 1.0f, 1e-6f, "restamp size_h");
+            MPE_CHECK_NEAR (&t, h1 -> mass, 3.0f, 1e-6f, "restamp mass preserved");
+            MPE_CHECK_NEAR (&t, h1 -> inertia_tensor_local.matrix [0][0], 2.25f, 1e-5f, "restamp Ixx");
+            MPE_CHECK_NEAR (&t, h1 -> inertia_tensor_local.matrix [1][1], 2.25f, 1e-5f, "restamp Iyy");
+            MPE_CHECK_NEAR (&t, h1 -> inertia_tensor_local.matrix [2][2], 4.0f, 1e-5f, "restamp Izz");
+            MPE_CHECK_NEAR (&t, h1 -> inverse_inertia_tensor_local.matrix [2][2], 0.25f, 1e-5f, "restamp inv Izz");
+            double rmax2 = 0.0;
+            for (int i = 0; i < h1 -> hull_vert_count; i++) {
+                const mig_hull_point *v = &w1.hull_verts [h1 -> hull_vert_base + i];
+                const double r2 = v -> x * v -> x + v -> y * v -> y + v -> z * v -> z;
+                if (r2 > rmax2) { rmax2 = r2; }
+            }
+            MPE_CHECK_NEAR (&t, (float) sqrt (rmax2), h1 -> radius, 1e-5f, "restamp pool bound = radius");
+            MPE_CHECK (&t, physics_world_restamp_hull (&w1, prism_id, 0.0, 1.0) == -1);
+            MPE_CHECK (&t, physics_world_restamp_hull (&w1, prism_id, 4.0, -1.0) == -1);
+            MPE_CHECK (&t, physics_world_restamp_hull (&w1, prism_id, 1.0e300, 1.0) == -1);
+            MPE_CHECK (&t, physics_world_restamp_hull (&w1, 999999u, 1.0, 1.0) == -1);
+            MPE_CHECK_NEAR (&t, h1 -> hull_size_s, 4.0f, 1e-6f, "restamp refusal keeps stamps");
+            MPE_CHECK_NEAR (&t, h1 -> inertia_tensor_local.matrix [2][2], 4.0f, 1e-5f, "restamp refusal keeps inertia");
+            const int sph = physics_world_add_sphere (&w1, 0.5f, 1.0f, (vector3) {3.0f, 1.0f, 0.0f});
+            MPE_CHECK (&t, sph >= 0);
+            MPE_CHECK (&t, physics_world_restamp_hull (&w1, w1.bodies [sph].object_id, 1.0, 1.0) == -1);
+        }
         physics_world_cleanup (&w1);
+    }
+
+    /* --- 1b. ell restamp = fresh spawn at the new sizes ------------------ */
+    {
+        physics_world w1b;
+        mpe_world_begin (&w1b);
+        mpe_config_t c1b = g_cfg;
+        c1b.composite.hull = 0;
+        physics_world_set_config (&w1b, &c1b);
+        const int ie = physics_world_add_hull (&w1b, mpe_hull_shape_ellipsoid, 2.0, 4.0, 2.0f,
+                                               (vector3) {0.0f, 5.0f, 0.0f});
+        MPE_CHECK (&t, ie >= 0);
+        rigidbody *e1 = &w1b.bodies [ie];
+        const uint32_t ell_id = e1 -> object_id;
+        MPE_CHECK (&t, physics_world_restamp_hull (&w1b, ell_id, 4.0, 2.0) == 0);
+        MPE_CHECK (&t, e1 -> hull_analytic == 1);
+        MPE_CHECK_NEAR (&t, e1 -> hull_semi_axes.x, 2.0f, 1e-6f, "ell restamp semi a");
+        MPE_CHECK_NEAR (&t, e1 -> hull_semi_axes.y, 2.0f, 1e-6f, "ell restamp semi b");
+        MPE_CHECK_NEAR (&t, e1 -> hull_semi_axes.z, 1.0f, 1e-6f, "ell restamp semi c");
+        const int ie2 = physics_world_add_hull (&w1b, mpe_hull_shape_ellipsoid, 4.0, 2.0, 2.0f,
+                                                (vector3) {0.0f, 9.0f, 0.0f});
+        MPE_CHECK (&t, ie2 >= 0);
+        rigidbody *e2 = &w1b.bodies [ie2];
+        for (int k = 0; k < 3; k++) {
+            MPE_CHECK_NEAR (&t, e1 -> inertia_tensor_local.matrix [k][k],
+                            e2 -> inertia_tensor_local.matrix [k][k], 1e-4f, "ell restamp inertia = fresh spawn");
+        }
+        MPE_CHECK_NEAR (&t, e1 -> radius, e2 -> radius, 1e-5f, "ell restamp bound = fresh spawn");
+        MPE_CHECK (&t, physics_world_restamp_hull (&w1b, ell_id, 0.0, 2.0) == -1);
+        MPE_CHECK_NEAR (&t, e1 -> hull_semi_axes.x, 2.0f, 1e-6f, "ell restamp refusal keeps semi-axes");
+        physics_world_cleanup (&w1b);
     }
 
     /* --- 2. composite.hull 0: the hull is a ghost ----------------------- */

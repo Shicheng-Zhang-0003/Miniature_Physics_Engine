@@ -379,6 +379,15 @@ const char *mpe_object_type_code (const rigidbody *rigid_body);
  * world can hold hull bodies that simply make no contacts. */
 int physics_world_add_hull (physics_world *world, mpe_hull_shape_kind kind,
                             double s, double h, float mass, vector3 position);
+/* Restamp one hull body in place at new (s,h) sizes (same catalog kind,
+ * mass preserved): pool vertices, inertia pair, bounding radius and the
+ * ellipsoid semi-axes are rebuilt through the spawn-time catalog path, so
+ * a restamped body matches a fresh spawn at the new sizes exactly.
+ * Returns 0 on success (body woken, world revision bumped) and -1 on any
+ * refusal (bad id/sizes/slice), in which case nothing is mutated. The
+ * icosahedron ignores h, mirroring spawn. Spawn itself is not
+ * flag-gated; restamp likewise touches geometry stamps only. */
+int physics_world_restamp_hull (physics_world *world, uint32_t object_id, double s, double h);
 /* Hull-vs-floor support-vertex manifold: the up-to-4 deepest COM-rotated
  * vertices below `plane_y` (slop-gated like collision_static_plane_cube).
  * Refuses (false) for non-hull bodies, pool-slice defects, and flag-0
