@@ -208,16 +208,18 @@ for the solver math), so analytic mode builds NO roller bodies (6 bodies /
 
 ```
 a = normalize(chassis_R · roller_axle_local),  a.y = 0 (contact plane)
-v_slip = (v_wheel + ω × r_c) · a,   r_c = (0,-r_run,0)
-F = -a · f_max · clamp(v_slip / VREF, -1, 1)
-f_max = MU · N_static_share,   MU = 0.7, VREF = 0.05 m/s
+v_slip = (v_wheel + ω × r_c + dv_a_motor) · a,   r_c = (0,-r_run,0)
+J = m_eff * |v_slip|,   F = J/dt,   |F| <= f_max
+f_max = MU · N_static_share,   MU = 0.7
 ```
 
 Honesty case (why physics, not the retired `sin45·Στ/r` cheat): per-WHEEL
 force + `r_c × F` reaction torque (genuinely loads the motor) — never to
 the chassis; Coulomb-capped (`|F| ≤ MU·N`, static-share normal, documented
-~25% load-transfer error under hard accel); dissipative (`F ∝ −v_slip`,
+~25% load-transfer error under hard accel); dissipative (opposes slip,
 zero at zero slip — the cheat pushed at full stall with no motion);
+one-tick impulse closure below saturation (no VREF slider / limit cycle;
+the Coulomb cap binds only on genuine burnout);
 contact-gated at TRUE-CONTACT scale (patch bottom ≤ 1 cm, the slop scale —
 DESPOT-2026-09-28: was 5 cm of hover force); single tangential model
 (analytic hubs ship zero isotropic friction, engine supplies the normal

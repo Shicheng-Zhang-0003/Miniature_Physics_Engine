@@ -283,6 +283,11 @@ int mfs_t_tank (void) {
          * bit-identical disp/heading over three -O2 runs and under
          * -O1+ASan/UBSan (both failed identically pre-rebaseline, proving
          * determinism, not flake). */
+        /* DESPOT-2026-11-29: the relative-motion rolling law is available
+         * behind world->rolling_relative_policy, but the shipped default is
+         * still the absolute-spin law these baselines were measured under.
+         * Keep the historical anchors so the opt-in cannot silently move
+         * the vehicle calibration. */
         MFS_CHECK_REL (t_ptr, heading, 2.8206f, 0.08f, "tank pivot heading (measured baseline)");
         /* DESPOT-2026-10-20 CCD-TOI GRAVITY re-baseline: the sweep-clamped
          * ticks of the physics loop no longer double-count gravity (the

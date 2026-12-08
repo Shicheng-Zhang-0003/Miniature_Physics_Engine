@@ -7,18 +7,22 @@
 ## Vibe Coded Industries Production 1
 
 > **STATUS: STABLE — VERIFIED (active development).** Quick profile
-> 95/95 green, canonical C suite 81 total (79 blocking physics/MIG/CAD
-> gates + 2 diag-informational), MFS unified suite 37 gates (5 gated
-> pass / 0 fail, 12 info-diags), determinism twins bitwise identical at
-> `MPE_THREADS=1/4/8`. Full-profile physics tests are green under
-> ASan/UBSan; remaining reds are documented pre-existing limitations, not
-> regressions.
+> 131/131 checks green (0 blocking, 2 informational), canonical C suite
+> 117 total (115 blocking physics/MIG/CAD/audit gates + 2 diag-informational),
+> MFS unified suite 38/38 gates green (5 gated pass / 0 fail, 12 info-diags),
+> determinism matrix `{gcc, clang} × {-O0, -O2} × MPE_THREADS=1/4/8` pinned to
+> one 12-island state hash (`82eb2bde`). Full profile: 407 checks / 405 passed /
+> 2 xfailed / 30 informational / 0 failed / 0 blocking; MGB 44/0. Remaining
+> xfails are documented pre-existing limitations, not regressions.
 >
 > **Active head:** `v16R1` (external tag/release: `V1.6-RC1`, pushed 2026-11-22). GTK4
 > port with a modular kernel, per-world config, no kernel global
 > simulation state, MIG composite/hull/void train, CAD editor model
-> expansion (WP8 first slice), and CAD editor model menus (7/8/9 numeric
-> pages). Build from `v16R1/src`; verify from the repository root with
+> (per-design undo/clipboard, spec-persisted part properties), wired
+> 7/8/9 CAD menus driven by a headless menu-logic brick, and a three-pane
+> CAD workspace (feature tree, property/tool inspector with subtract tools
+> and derived analysis, view navigation). Build from `v16R1/src`; verify
+> from the repository root with
 > `python3 tools/test_runner.py --profile quick`.
 
 **License:** GPL-3.0 · **Language:** C · **UI:** GTK4 · **Renderer:** OpenGL

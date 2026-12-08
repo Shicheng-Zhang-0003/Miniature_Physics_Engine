@@ -84,9 +84,10 @@ static bool com_cross_gl_ready = false;
  * 2.4 narrowphase ghost uses, physics_world.c mpe_composite_ghost_refresh,
  * so what you see is what collides). Scale comes from the part's own
  * primitive (unit meshes: sphere r; cylinder axle-X half-length/r; cube
- * half extensions). Parts carry no authored colour until the WP4 editor,
- * so the parent body's colour is the truth. Returns 0 when the per-type
- * instance guard is full (caller counts the drop). */
+ * half extensions). A part with an authored colour uses it; otherwise
+ * the parent body's colour is the truth (weld/primitive-built
+ * composites, which carry no authored appearance). Returns 0 when the
+ * per-type instance guard is full (caller counts the drop). */
 static int render_pack_composite_part (float *target_array, int *target_count, const vector3 *world_pos,
                                        const vector4 *world_ori, const composite_part *part,
                                        const vector3 *body_colour) {
@@ -124,9 +125,10 @@ static int render_pack_composite_part (float *target_array, int *target_count, c
     } model_matrix.matrix [3][3] = 1.0f;
     int idx = (*target_count) * 19;
     math4_to_flat_array (model_matrix, &target_array [idx]);
-    target_array [idx + 16] = body_colour -> x;
-    target_array [idx + 17] = body_colour -> y;
-    target_array [idx + 18] = body_colour -> z;
+    const vector3 *draw_colour = (part -> has_colour) ? &part -> colour : body_colour;
+    target_array [idx + 16] = draw_colour -> x;
+    target_array [idx + 17] = draw_colour -> y;
+    target_array [idx + 18] = draw_colour -> z;
     (*target_count)++;
     return 1;
 }
@@ -157,7 +159,7 @@ static void render_pack_hull (float *target_array, int *target_count, const rigi
 }
 static void render_delete_gl_objects (void);
 void render_cleanup (void);
-void render_init () {
+void render_init (void) {
     /* Re-init safe: initialising twice used to either leak (re-running
      * creation) or wedge on stale state (early return). Tear down the
      * previous GL + CPU state first so re-init is a clean rebuild. A

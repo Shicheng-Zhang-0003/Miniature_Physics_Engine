@@ -14,6 +14,7 @@
 #include <stdint.h>
 #include "term_posix.h" /* POSIX command-logic helpers (no libglib) */
 #include "../core/rigidbody.h"
+#include "../core/physics_world.h" /* mpe_hull_shape_kind for touch/cp parity */
 #include "../core/mig_spec.h"
 #include "../config/mpe_constants.h"
 /* alias table dimensions (storage lives in debug_terminal.c) */
@@ -88,6 +89,7 @@ void term_print_world (void);
 void term_print_camera (void);
 void term_print_spawner (void);
 int term_create_object (object_type spawn_type);
+int term_create_hull (mpe_hull_shape_kind kind);
 int term_duplicate_object (int source_index);
 void term_set_object_mass (int object_index, float new_mass);
 void term_set_object_static (int object_index, bool make_static);

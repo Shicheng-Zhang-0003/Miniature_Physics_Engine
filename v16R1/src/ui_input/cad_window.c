@@ -158,16 +158,25 @@
  * solver ban is untouched. MATH_PI (math3d.h), never M_PI.
  */
 #include "cad_window.h"
+#include "cad_menus.h" /* closing the window closes its menu pages */
 #include "../mpe_engine.h"
 #include "../cad/cad_editor.h"
 #include "../cad/cad_view_math.h"
+#include "../core/event_log.h"
 #include "term_priv.h"
 #include "mig_editor.h" /* WP4 4.6p: the save notifies the 4.4 panel */
 #include "mouse_lock.h"
 #include <gtk/gtk.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <math.h>
+
+/* The public panel hooks are called by the thin menu wrapper; the static
+ * implementations live with the GTK widgets below. */
+static void cw_refresh_panels (void);
+static mig_part_type cw_geom_twin (mig_part_type t);
+
 
 /* ---- widget handles --------------------------------------------------- */
 
@@ -176,6 +185,25 @@ static GtkWidget *cw_gl_area = NULL;
 static GtkWidget *cw_name_entry = NULL;
 static GtkWidget *cw_spec_dropdown = NULL;
 static GtkWidget *cw_status_label = NULL;
+static GtkWidget *cw_tree = NULL;
+static GtkWidget *cw_prop_title = NULL;
+static GtkWidget *cw_prop_detail = NULL;
+static GtkWidget *cw_prop_pos [3] = {NULL, NULL, NULL};
+static GtkWidget *cw_prop_dims = NULL;
+static GtkWidget *cw_prop_mass = NULL;
+static GtkWidget *cw_prop_name = NULL;
+static GtkWidget *cw_prop_color = NULL;
+static GtkWidget *cw_prop_visible = NULL;
+static GtkWidget *cw_prop_locked = NULL;
+static GtkWidget *cw_tool_target = NULL;
+static GtkWidget *cw_tool_center [3] = {NULL, NULL, NULL};
+static GtkWidget *cw_tool_half [3] = {NULL, NULL, NULL};
+static GtkWidget *cw_tool_radius = NULL;
+static GtkWidget *cw_analysis_label = NULL;
+static GtkWidget *cw_grid_check = NULL;
+static int cw_tree_syncing = 0;
+static int cw_prop_syncing = 0;
+static int cw_show_grid = 1;
 static guint cw_timeout_id = 0;
 
 /* ---- the model + camera (window-owned statics; the design survives
@@ -252,6 +280,16 @@ static float cw_settle_rest_y = 0.0f;
  * engine's on_keypress/on_key_released pattern: press sets, release
  * clears — polled by the tick, so key repeat never matters). */
 static int cw_look_locked = 0;
+/* Phase 2 CAD mouse navigation: Alt+drag orbits about the MODEL (the
+ * gated cad_view_orbit helper); MMB drag pans; a clean MMB click keeps
+ * the old destroy verb. Neither touch is a design edit. */
+static int cw_orbiting = 0;
+static int cw_panning = 0;
+static double cw_nav_start_x = 0.0;
+static double cw_nav_start_y = 0.0;
+static double cw_nav_last_x = 0.0;
+static double cw_nav_last_y = 0.0;
+static int cw_nav_moved = 0;
 static int cw_key_w = 0;
 static int cw_key_a = 0;
 static int cw_key_s = 0;
@@ -283,6 +321,9 @@ static int cw_count_grid = 0;
 static GLuint cw_vao_crosshair = 0;
 static GLuint cw_vbo_crosshair = 0;
 static int cw_count_crosshair = 0;
+static GLuint cw_vao_axes = 0;
+static GLuint cw_vbo_axes = 0;
+static int cw_count_axes = 0;
 
 /* Vertex format: {pos3, normal3} interleaved (6 floats). The unit
  * meshes are built once per open into these static buffers:
@@ -290,17 +331,20 @@ static int cw_count_crosshair = 0;
  *   cube:   6 faces x 2 tris x 3 verts x 6 floats
  *   cyl:    24 segs x (2 side + 2 caps) tris x 3 verts x 6 floats
  *   grid:   21 lines x 2 axes x 2 verts x 6 floats
- *   cross:  2 lines x 2 verts x 6 floats (NDC, 4.6j) */
+ *   cross:  2 lines x 2 verts x 6 floats (NDC, 4.6j)
+ *   axes:   3 lines x 2 verts x 6 floats (world origin markers) */
 #define CW_SPHERE_FLOATS (12 * 16 * 2 * 3 * 6)
 #define CW_CUBE_FLOATS (6 * 2 * 3 * 6)
 #define CW_CYLINDER_FLOATS (24 * 4 * 3 * 6)
 #define CW_GRID_FLOATS (21 * 2 * 2 * 6)
 #define CW_CROSSHAIR_FLOATS (2 * 2 * 6)
+#define CW_AXES_FLOATS (3 * 2 * 6)
 static float cw_mesh_sphere [CW_SPHERE_FLOATS];
 static float cw_mesh_cube [CW_CUBE_FLOATS];
 static float cw_mesh_cylinder [CW_CYLINDER_FLOATS];
 static float cw_mesh_grid [CW_GRID_FLOATS];
 static float cw_mesh_crosshair [CW_CROSSHAIR_FLOATS];
+static float cw_mesh_axes [CW_AXES_FLOATS];
 
 /* ---- shaders (inline string literals: no file dependencies, the
  * window's own program — the main renderer's shader files are
@@ -479,6 +523,29 @@ static int cw_fill_crosshair (float *out) {
     return n / 6;
 }
 
+
+/* World-axis lines through the grid origin, one contiguous pair per
+ * axis so the renderer can tint each pair (X red, Y green, Z blue)
+ * with one uniform color change and a 2-vertex draw offset. */
+static int cw_fill_axes (float *out) {
+    const float nrm [3] = {0.0f, 1.0f, 0.0f};
+    const float span = 5.0f;
+    const float x0 [3] = {-span, 0.0f, 0.0f};
+    const float x1 [3] = { span, 0.0f, 0.0f};
+    const float y0 [3] = {0.0f, 0.0f, 0.0f};
+    const float y1 [3] = {0.0f, span, 0.0f};
+    const float z0 [3] = {0.0f, 0.0f, -span};
+    const float z1 [3] = {0.0f, 0.0f,  span};
+    int n = 0;
+    n = cw_vert (out, n, x0, nrm);
+    n = cw_vert (out, n, x1, nrm);
+    n = cw_vert (out, n, y0, nrm);
+    n = cw_vert (out, n, y1, nrm);
+    n = cw_vert (out, n, z0, nrm);
+    n = cw_vert (out, n, z1, nrm);
+    return n / 6;
+}
+
 /* ---- GL build ---------------------------------------------------------- */
 
 static GLuint cw_compile_shader (GLenum type, const char *source) {
@@ -580,6 +647,21 @@ static void cw_mat_perspective (cw_mat4 m, float fov_y_deg, float aspect,
     m [14] = (2.0f * far_z * near_z) / (near_z - far_z);
 }
 
+
+/* Orthographic companion for the editor's ortho_mode. The half-height
+ * is derived from the SAME fov/distance as the perspective view, so
+ * toggling projection never changes the apparent zoom. */
+static void cw_mat_orthographic (cw_mat4 m, float half_h, float aspect,
+                                  float near_z, float far_z) {
+    for (int i = 0; i < 16; i++) { m [i] = 0.0f; }
+    const float h = (half_h > 0.0f) ? half_h : 1.0f;
+    m [0] = 1.0f / (h * aspect);
+    m [5] = 1.0f / h;
+    m [10] = -2.0f / (far_z - near_z);
+    m [14] = -(far_z + near_z) / (far_z - near_z);
+    m [15] = 1.0f;
+}
+
 /* View matrix straight from the GATED camera basis (cad_view_forward/
  * right/up/eye): the window re-uses the math the suite pins. */
 static void cw_mat_look_at (cw_mat4 m, const cad_view_camera *camera) {
@@ -654,10 +736,15 @@ static int cw_pick (double px, double py, float *out_t, vector3 *out_point,
     float best_t = 0.0f;
     for (int i = 0; i < cw_design.count; i++) {
         const mig_part *p = &cw_design.parts [i];
+        int visible = 1;
+        if (cad_get_visible (&cw_design, i, &visible) != cad_ok || !visible) {
+            continue; /* hidden parts cannot be picked or dragged */
+        }
         cad_view_hit hit;
-        if (p -> type == mig_part_sphere) {
+        const mig_part_type g = cw_geom_twin (p -> type);
+        if (g == mig_part_sphere) {
             hit = cad_view_pick_sphere (ray, p -> position, p -> radius);
-        } else if (p -> type == mig_part_cube) {
+        } else if (g == mig_part_cube) {
             hit = cad_view_pick_box (ray, p -> position, p -> half_extensions,
                                      p -> orientation);
         } else {
@@ -729,15 +816,24 @@ static void cw_status_refresh (void) {
                   cw_type_name (cw_design.parts [cw_design.selected].type));
         sel = selbuf;
     }
-    char buf [256];
+    char buf [320];
+    int preset = CAD_VIEW_ISO;
+    int ortho = 0;
+    (void) cad_get_view_preset (&cw_design, &preset);
+    (void) cad_get_ortho (&cw_design, &ortho);
+    static const char *view_names [] = {"iso", "front", "back", "left",
+                                        "right", "top", "bottom"};
+    const char *view = (preset >= 0 && preset < CAD_VIEW_COUNT)
+        ? view_names [preset] : "iso";
     snprintf (buf, sizeof (buf),
-              "parts %d/%d | sel %s | place %s%s | res %s | mov %s | "
-              "snap %.3g m | look %s | %s",
+              "parts %d/%d | sel %s (%d) | place %s%s | res %s | mov %s | "
+              "snap %.3g m | view %s/%s | look %s | %s",
               cw_design.count, cw_design.max_parts, sel,
+              cad_selection_count (&cw_design),
               cw_place_void ? "void " : "", cw_type_name (cw_place_type),
               (cw_resize_grow > 0) ? "+" : "-",
               (cw_nudge_dir > 0) ? "+" : "-",
-              (double) cw_design.snap_step,
+              (double) cw_design.snap_step, view, ortho ? "ortho" : "persp",
               cw_look_locked ? "locked" : "free", cw_design.name);
     gtk_label_set_text (GTK_LABEL (cw_status_label), buf);
 }
@@ -758,6 +854,32 @@ static void cw_status_err (const char *message) {
     term_err ("mpe: cad: ");
     term_out (message);
     term_out ("\n");
+}
+
+
+/* The menu wrapper owns the event log; these are its visible half. */
+void cad_window_report (const char *status, int bad) {
+    if (!status || !*status) { return; }
+    if (bad) { cw_status_err (status); } else { cw_status_ok (status); }
+}
+
+void cad_window_refresh_panels (void) {
+    cw_refresh_panels ();
+}
+
+/* VIEW/ORTHO actions set editor-only state on the design; the camera
+ * copies that state here. Orbit/pan/fit deliberately do NOT write back:
+ * they are viewport navigation, not authored design state. */
+void cad_window_sync_view_state (void) {
+    if (!cw_design_ready) { return; }
+    int preset = CAD_VIEW_ISO;
+    int ortho = 0;
+    if (cad_get_view_preset (&cw_design, &preset) != cad_ok) {
+        preset = CAD_VIEW_ISO;
+    }
+    (void) cad_get_ortho (&cw_design, &ortho);
+    cw_camera = cad_view_with_preset (cw_camera, preset);
+    (void) ortho; /* read by cw_on_render from the design every frame */
 }
 
 /* ---- spec dropdown (mirrors the shared store, 4.4-panel pattern) ------- */
@@ -810,20 +932,14 @@ static void cw_save_design (void) {
     mig_spec spec;
     int rc = cad_design_to_spec (&cw_design, &spec);
     if (rc != cad_ok) {
-        char buf [160];
-        if (rc == cad_void_grammar) {
-            snprintf (buf, sizeof (buf),
-                      "save refused (void-grammar: v1 spec cannot express voids "
-                      "— remove voids or undo with U; void persistence is 7.0d)");
-        } else {
-            snprintf (buf, sizeof (buf), "save refused (%s)", cw_err_name (rc));
-        }
+        char buf [128];
+        snprintf (buf, sizeof (buf), "save refused (%s)", cw_err_name (rc));
         cw_status_err (buf);
         return;
     }
-    char text [8192];
-    size_t n = mig_spec_emit_normalized (&spec, text, sizeof (text));
-    if ((n == 0) || (n >= sizeof (text))) {
+    size_t n = 0;
+    char *text = mig_spec_emit_alloc (&spec, &n);
+    if (!text) {
         cw_status_err ("save refused (emit overflow)");
         return;
     }
@@ -831,11 +947,13 @@ static void cw_save_design (void) {
     snprintf (path, sizeof (path), "./.cad_window_%s.spec", cw_design.name);
     FILE *f = fopen (path, "w");
     if (!f) {
+        free (text);
         cw_status_err ("save refused (cannot write temp spec)");
         return;
     }
     fwrite (text, 1, n, f);
     fclose (f);
+    free (text);
     mig_spec parsed;
     int prc = mig_spec_parse_file (path, cw_design.max_parts, &parsed);
     remove (path);
@@ -888,6 +1006,7 @@ static void cw_load_selected (void) {
         gtk_editable_set_text (GTK_EDITABLE (cw_name_entry), cw_design.name);
     }
     cw_refresh_dropdown ();
+    cw_refresh_panels ();
     char buf [192];
     snprintf (buf, sizeof (buf), "loaded %s (%d parts) from spec store",
               cw_design.name, cw_design.count);
@@ -945,10 +1064,18 @@ static void cw_spawn_to_world (void) {
         cw_status_err (buf);
         return;
     }
+    /* Authored surface (material + per-part colour) travels alongside
+     * the raw assembly-frame parts; the engine validates it per field. */
+    mig_part_surface surfaces [CAD_MAX_PARTS];
+    if (cad_export_surfaces (&cw_design, surfaces) != cad_ok) {
+        cw_status_err ("spawn refused (surface export)");
+        return;
+    }
     physics_world *world = physics_world_get_primary ();
-    const int body_index = physics_world_add_composite (world,
-                                                        cw_design.parts,
-                                                        cw_design.count);
+    const int body_index = physics_world_add_composite_surfaced (world,
+                                                                 bridge_parts,
+                                                                 surfaces,
+                                                                 cw_design.count);
     if (body_index < 0) {
         cw_status_err ("spawn refused (engine: mass/bound window or part cap)");
         return;
@@ -1018,6 +1145,322 @@ static void cw_local_dims (const mig_part *p, float *dx, float *dy,
     *dx = p -> cylinder_half_length;
     *dy = p -> radius;
     *dz = p -> radius;
+}
+
+/* ---- Phase 2: feature tree + property panel -------------------------
+ * The tree and the panel are pure views of cw_design. Every widget edit
+ * calls a model verb (never a struct poke), publishes one event, and
+ * rebuilds the views. Selection is shell state, so clicks do not consume
+ * undo; visibility/lock/name/colour/pose are authored/editor state with
+ * the model's own undo semantics.
+ */
+
+/* The Phase 3 tool helpers already publish the canonical one-line status
+ * (including rc); do not format it twice or push two events. */
+static void cw_ui_status_text (const char *text, int rc) {
+    if (!text || !*text) { return; }
+    if (rc == cad_ok) {
+        cw_status_ok (text);
+        event_log_push (log_info, "CAD panel: %s", text);
+    } else {
+        cw_status_err (text);
+        event_log_push (log_warn, "CAD panel: %s", text);
+    }
+}
+
+static void cw_ui_status (const char *what, int rc) {
+    char buf [192];
+    snprintf (buf, sizeof (buf), "%s (rc=%d)", what, rc);
+    cw_ui_status_text (buf, rc);
+}
+
+static void cw_on_tree_press (GtkGestureClick *gesture, gint n_press,
+                              gdouble x, gdouble y, gpointer user_data) {
+    (void) n_press;
+    (void) x;
+    (void) y;
+    const guint button = gtk_gesture_single_get_current_button (
+        GTK_GESTURE_SINGLE (gesture));
+    if (button != 1 || !cw_design_ready) { return; }
+    const int idx = GPOINTER_TO_INT (user_data);
+    if (idx < 0 || idx >= cw_design.count) { return; }
+    const GdkModifierType state = gtk_event_controller_get_current_event_state (
+        GTK_EVENT_CONTROLLER (gesture));
+    const int rc = (state & GDK_CONTROL_MASK) ? cad_select_toggle (&cw_design, idx)
+        : (state & GDK_SHIFT_MASK) ? cad_select_add (&cw_design, idx)
+        : (cad_select_clear (&cw_design) == cad_ok
+           ? cad_select (&cw_design, idx) : cad_bad_arg);
+    if (rc == cad_ok) {
+        char buf [96];
+        snprintf (buf, sizeof (buf), "selected part %d", idx);
+        event_log_push (log_info, "CAD panel: %s", buf);
+    }
+    cw_refresh_panels ();
+}
+
+static void cw_on_vis_toggle (GtkToggleButton *button, gpointer user_data) {
+    if (cw_tree_syncing || !cw_design_ready) { return; }
+    const int idx = GPOINTER_TO_INT (user_data);
+    const int rc = cad_set_visible (&cw_design, idx,
+                                    gtk_toggle_button_get_active (button) ? 1 : 0);
+    cw_ui_status (gtk_toggle_button_get_active (button)
+                  ? "show part" : "hide part", rc);
+    cw_refresh_panels ();
+}
+
+static void cw_on_lock_toggle (GtkToggleButton *button, gpointer user_data) {
+    if (cw_tree_syncing || !cw_design_ready) { return; }
+    const int idx = GPOINTER_TO_INT (user_data);
+    const int rc = cad_set_locked (&cw_design, idx,
+                                   gtk_toggle_button_get_active (button) ? 1 : 0);
+    cw_ui_status (gtk_toggle_button_get_active (button)
+                  ? "lock part" : "unlock part", rc);
+    cw_refresh_panels ();
+}
+
+static void cw_on_prop_name (GtkEntry *entry, gpointer user_data) {
+    (void) user_data;
+    if (!cw_design_ready || cw_design.selected < 0 ||
+        cw_design.selected >= cw_design.count) { return; }
+    /* An empty entry CLEARS the per-part tag — the model's documented
+     * contract, and the v2 grammar omits the token for an empty name. */
+    const int rc = cad_set_part_name (&cw_design, cw_design.selected,
+                                      gtk_editable_get_text (GTK_EDITABLE (entry)));
+    cw_ui_status ("part name", rc);
+    cw_refresh_panels ();
+}
+
+static void cw_on_prop_color (GObject *source, GParamSpec *pspec,
+                              gpointer user_data) {
+    (void) pspec;
+    (void) user_data;
+    if (cw_prop_syncing || !cw_design_ready || cw_design.selected < 0 ||
+        cw_design.selected >= cw_design.count) { return; }
+    const GdkRGBA *rgba = gtk_color_dialog_button_get_rgba (
+        GTK_COLOR_DIALOG_BUTTON (source));
+    if (!rgba) { return; }
+    const vector3 color = {(float) rgba -> red, (float) rgba -> green,
+                           (float) rgba -> blue};
+    const int rc = cad_set_part_color (&cw_design, cw_design.selected, color);
+    cw_ui_status ("part colour", rc);
+}
+
+static void cw_on_prop_flag (GtkToggleButton *button, gpointer user_data) {
+    const int visible_action = GPOINTER_TO_INT (user_data);
+    if (cw_prop_syncing || !cw_design_ready || cw_design.selected < 0 ||
+        cw_design.selected >= cw_design.count) { return; }
+    const int idx = cw_design.selected;
+    const int value = gtk_toggle_button_get_active (button) ? 1 : 0;
+    const int rc = visible_action
+        ? cad_set_visible (&cw_design, idx, value)
+        : cad_set_locked (&cw_design, idx, value);
+    cw_ui_status (visible_action
+                  ? (value ? "show part" : "hide part")
+                  : (value ? "lock part" : "unlock part"), rc);
+    cw_refresh_panels ();
+}
+
+static void cw_on_pos_spin (GtkSpinButton *spin, gpointer user_data) {
+    if (cw_prop_syncing || !cw_design_ready || cw_design.selected < 0 ||
+        cw_design.selected >= cw_design.count) { return; }
+    const int axis = GPOINTER_TO_INT (user_data);
+    vector3 pos = cw_design.parts [cw_design.selected].position;
+    const float *slot = (axis == 0) ? &pos.x : (axis == 1) ? &pos.y : &pos.z;
+    const float old = *slot;
+    if (axis == 0) { pos.x = (float) gtk_spin_button_get_value (spin); }
+    else if (axis == 1) { pos.y = (float) gtk_spin_button_get_value (spin); }
+    else { pos.z = (float) gtk_spin_button_get_value (spin); }
+    const int rc = cad_set_position (&cw_design, cw_design.selected, pos);
+    if (rc != cad_ok) {
+        cw_prop_syncing = 1;
+        gtk_spin_button_set_value (spin, old); /* refused: never show a lie */
+        cw_prop_syncing = 0;
+    }
+    cw_ui_status ("part position", rc);
+}
+
+/* ---- Phase 3: subtract tools + derived analysis -----------------------
+ * The widgets only collect numbers. The headless tool helpers choose the
+ * verb, validate, publish the status and take the single undo slot; this
+ * file never calls cad_subtract_* or recomputes an analysis formula. */
+static void cw_on_subtract_box (GtkButton *button, gpointer user_data) {
+    (void) button;
+    (void) user_data;
+    if (!cw_design_ready || !cw_tool_target) { return; }
+    const int target = (int) gtk_spin_button_get_value (
+        GTK_SPIN_BUTTON (cw_tool_target));
+    vector3 center = {0.0f, 0.0f, 0.0f};
+    vector3 half = {0.0f, 0.0f, 0.0f};
+    for (int a = 0; a < 3; a++) {
+        const float v = (float) gtk_spin_button_get_value (
+            GTK_SPIN_BUTTON (cw_tool_center [a]));
+        if (a == 0) { center.x = v; half.x = (float) gtk_spin_button_get_value (
+            GTK_SPIN_BUTTON (cw_tool_half [a])); }
+        else if (a == 1) { center.y = v; half.y = (float) gtk_spin_button_get_value (
+            GTK_SPIN_BUTTON (cw_tool_half [a])); }
+        else { center.z = v; half.z = (float) gtk_spin_button_get_value (
+            GTK_SPIN_BUTTON (cw_tool_half [a])); }
+    }
+    char status [192];
+    const int rc = cad_menu_tool_subtract_box (
+        &cw_design, target, center, half, status, sizeof (status));
+    cw_ui_status_text (status, rc);
+    cw_refresh_panels ();
+    if (cw_gl_area) { gtk_gl_area_queue_render (GTK_GL_AREA (cw_gl_area)); }
+}
+
+static void cw_on_subtract_sphere (GtkButton *button, gpointer user_data) {
+    (void) button;
+    (void) user_data;
+    if (!cw_design_ready || !cw_tool_target || !cw_tool_radius) { return; }
+    const int target = (int) gtk_spin_button_get_value (
+        GTK_SPIN_BUTTON (cw_tool_target));
+    vector3 center = {0.0f, 0.0f, 0.0f};
+    for (int a = 0; a < 3; a++) {
+        const float v = (float) gtk_spin_button_get_value (
+            GTK_SPIN_BUTTON (cw_tool_center [a]));
+        if (a == 0) { center.x = v; }
+        else if (a == 1) { center.y = v; }
+        else { center.z = v; }
+    }
+    const float radius = (float) gtk_spin_button_get_value (
+        GTK_SPIN_BUTTON (cw_tool_radius));
+    char status [192];
+    const int rc = cad_menu_tool_subtract_sphere (
+        &cw_design, target, center, radius, status, sizeof (status));
+    cw_ui_status_text (status, rc);
+    cw_refresh_panels ();
+    if (cw_gl_area) { gtk_gl_area_queue_render (GTK_GL_AREA (cw_gl_area)); }
+}
+
+static void cw_refresh_panels (void) {
+    if (!cw_tree || !cw_design_ready) { return; }
+    cw_tree_syncing = 1;
+    gtk_list_box_remove_all (GTK_LIST_BOX (cw_tree));
+    for (int i = 0; i < cw_design.count; i++) {
+        const mig_part *p = &cw_design.parts [i];
+        char name [MIG_SPEC_NAME_LEN];
+        char text [192];
+        name [0] = '\0';
+        (void) cad_get_part_name (&cw_design, i, name, (int) sizeof (name));
+        snprintf (text, sizeof (text), "#%d  %s%s", i, cw_type_name (p -> type),
+                  name [0] ? "  " : "");
+        if (name [0]) { strncat (text, name, sizeof (text) - strlen (text) - 1); }
+        GtkWidget *label = gtk_label_new (text);
+        gtk_label_set_xalign (GTK_LABEL (label), 0.0f);
+        gtk_widget_set_hexpand (label, TRUE);
+        int flag = 0;
+        (void) cad_get_visible (&cw_design, i, &flag);
+        GtkWidget *vis = gtk_check_button_new_with_label ("V");
+        gtk_toggle_button_set_active (GTK_TOGGLE_BUTTON (vis), flag != 0);
+        gtk_widget_set_tooltip_text (vis, "Visible (editor-only)");
+        g_signal_connect (vis, "toggled", G_CALLBACK (cw_on_vis_toggle),
+                          GINT_TO_POINTER (i));
+        (void) cad_get_locked (&cw_design, i, &flag);
+        GtkWidget *lock = gtk_check_button_new_with_label ("L");
+        gtk_toggle_button_set_active (GTK_TOGGLE_BUTTON (lock), flag != 0);
+        gtk_widget_set_tooltip_text (lock, "Locked: refuse edits (editor-only)");
+        g_signal_connect (lock, "toggled", G_CALLBACK (cw_on_lock_toggle),
+                          GINT_TO_POINTER (i));
+        GtkWidget *box = gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 4);
+        gtk_box_append (GTK_BOX (box), label);
+        gtk_box_append (GTK_BOX (box), vis);
+        gtk_box_append (GTK_BOX (box), lock);
+        GtkWidget *row = gtk_list_box_row_new ();
+        gtk_list_box_row_set_child (GTK_LIST_BOX_ROW (row), box);
+        if (cad_selection_contains (&cw_design, i) || i == cw_design.selected) {
+            gtk_widget_add_css_class (row, "cad-selected");
+        }
+        GtkGesture *click = gtk_gesture_click_new ();
+        gtk_gesture_single_set_button (GTK_GESTURE_SINGLE (click), 0);
+        g_signal_connect (click, "pressed", G_CALLBACK (cw_on_tree_press),
+                          GINT_TO_POINTER (i));
+        gtk_widget_add_controller (row, GTK_EVENT_CONTROLLER (click));
+        gtk_list_box_append (GTK_LIST_BOX (cw_tree), row);
+    }
+    cw_tree_syncing = 0;
+
+    /* Derived analysis is a pure readout of the ONE design. The dedicated
+     * report helper owns its format; the panel never caches numbers. */
+    if (cw_analysis_label) {
+        char report [CAD_MENU_REPORT_MIN_CAP + 128];
+        if (cad_menu_analysis_report (
+                &cw_design, report, sizeof (report)) == cad_ok) {
+            gtk_label_set_text (GTK_LABEL (cw_analysis_label), report);
+        } else {
+            gtk_label_set_text (GTK_LABEL (cw_analysis_label), "-");
+        }
+    }
+    if (cw_tool_target) {
+        const int target = (cw_design.selected >= 0 &&
+                            cw_design.selected < cw_design.count)
+            ? cw_design.selected : 0;
+        gtk_spin_button_set_value (GTK_SPIN_BUTTON (cw_tool_target),
+                                   (gdouble) target);
+    }
+
+    const int idx = cw_design.selected;
+    const int valid = cw_design_ready && idx >= 0 && idx < cw_design.count;
+    cw_prop_syncing = 1;
+    gtk_widget_set_sensitive (cw_prop_name, valid);
+    gtk_widget_set_sensitive (cw_prop_color, valid);
+    for (int a = 0; a < 3; a++) {
+        gtk_widget_set_sensitive (cw_prop_pos [a], valid);
+    }
+    gtk_widget_set_sensitive (cw_prop_visible, valid);
+    gtk_widget_set_sensitive (cw_prop_locked, valid);
+    if (!valid) {
+        gtk_label_set_text (GTK_LABEL (cw_prop_title), "No part selected");
+        gtk_label_set_text (GTK_LABEL (cw_prop_detail),
+                            "Click a feature, or Shift/Ctrl-click for multi-select");
+        gtk_label_set_text (GTK_LABEL (cw_prop_dims), "-");
+        gtk_label_set_text (GTK_LABEL (cw_prop_mass), "-");
+        gtk_editable_set_text (GTK_EDITABLE (cw_prop_name), "");
+        gtk_toggle_button_set_active (GTK_TOGGLE_BUTTON (cw_prop_visible), FALSE);
+        gtk_toggle_button_set_active (GTK_TOGGLE_BUTTON (cw_prop_locked), FALSE);
+        cw_prop_syncing = 0;
+        return;
+    }
+    const mig_part *p = &cw_design.parts [idx];
+    char buf [256];
+    snprintf (buf, sizeof (buf), "#%d  %s", idx, cw_type_name (p -> type));
+    gtk_label_set_text (GTK_LABEL (cw_prop_title), buf);
+    char tag [MIG_SPEC_NAME_LEN];
+    tag [0] = '\0';
+    (void) cad_get_part_name (&cw_design, idx, tag, (int) sizeof (tag));
+    snprintf (buf, sizeof (buf), "group %d  |  selected %d/%d%s%s",
+              cw_design.group_id [idx], cad_selection_count (&cw_design),
+              cw_design.count, tag [0] ? "  |  " : "", tag [0] ? tag : "");
+    gtk_label_set_text (GTK_LABEL (cw_prop_detail), buf);
+    gtk_editable_set_text (GTK_EDITABLE (cw_prop_name), tag);
+    const float pos [3] = {p -> position.x, p -> position.y, p -> position.z};
+    for (int a = 0; a < 3; a++) {
+        gtk_spin_button_set_value (GTK_SPIN_BUTTON (cw_prop_pos [a]), pos [a]);
+    }
+    float dx = 0.0f, dy = 0.0f, dz = 0.0f;
+    cw_local_dims (p, &dx, &dy, &dz);
+    snprintf (buf, sizeof (buf), "dims (local)  %.3g x %.3g x %.3g m",
+              (double) dx, (double) dy, (double) dz);
+    gtk_label_set_text (GTK_LABEL (cw_prop_dims), buf);
+    double mass = 0.0;
+    if (mig_part_mass (p, &mass) != mig_compose_ok) { mass = 0.0; }
+    snprintf (buf, sizeof (buf), "mass  %.6g kg%s", mass,
+              p -> type >= mig_part_void_sphere ? "  (void: signed)" : "");
+    gtk_label_set_text (GTK_LABEL (cw_prop_mass), buf);
+    int flag = 0;
+    (void) cad_get_visible (&cw_design, idx, &flag);
+    gtk_toggle_button_set_active (GTK_TOGGLE_BUTTON (cw_prop_visible), flag != 0);
+    (void) cad_get_locked (&cw_design, idx, &flag);
+    gtk_toggle_button_set_active (GTK_TOGGLE_BUTTON (cw_prop_locked), flag != 0);
+    vector3 color = {0.5f, 0.5f, 0.5f};
+    if (cad_get_part_color (&cw_design, idx, &color) != cad_ok) {
+        color = (vector3) {0.5f, 0.5f, 0.5f};
+    }
+    const GdkRGBA rgba = {(double) color.x, (double) color.y,
+                          (double) color.z, 1.0};
+    gtk_color_dialog_button_set_rgba (GTK_COLOR_DIALOG_BUTTON (cw_prop_color),
+                                      &rgba);
+    cw_prop_syncing = 0;
 }
 
 /* World-Y half-extents at the CURRENT orientation: the absolute values
@@ -1309,6 +1752,11 @@ static void cw_nudge_axis (int axis) {
     }
     if (cw_design.selected < 0) { return; }
     const int idx = cw_design.selected;
+    int locked = 0;
+    if (cad_get_locked (&cw_design, idx, &locked) == cad_ok && locked) {
+        cw_status_err ("move refused (part locked)");
+        return;
+    }
     vector3 pos = vector3_addition (cw_design.parts [idx].position, delta);
     cw_write_exact (idx, pos);
     const mig_part *q = &cw_design.parts [idx];
@@ -1318,6 +1766,7 @@ static void cw_nudge_axis (int axis) {
         pos.y = rest;
         cw_write_exact (idx, pos);
     }
+    cw_refresh_panels ();
     cw_status_refresh ();
 }
 
@@ -1348,6 +1797,8 @@ static void cw_delete_index (int idx) {
         char buf [128];
         snprintf (buf, sizeof (buf), "delete refused (%s)", cw_err_name (rc));
         cw_status_err (buf);
+    } else {
+        cw_refresh_panels ();
     }
     cw_status_refresh ();
 }
@@ -1478,6 +1929,7 @@ static void cw_place_part (double px, double py) {
         return;
     }
     cad_select (&cw_design, cw_design.count - 1);
+    cw_refresh_panels ();
     cw_status_refresh ();
 }
 
@@ -1497,6 +1949,11 @@ static void cw_resize_selected (int axis) {
     }
     const int idx = cw_design.selected;
     const mig_part *p = &cw_design.parts [idx];
+    int locked = 0;
+    if (cad_get_locked (&cw_design, idx, &locked) == cad_ok && locked) {
+        cw_status_err ("resize refused (part locked)");
+        return;
+    }
     /* WP7 7.0b: a void record resizes through its geometry twin's verb
      * (cad_set_dims_* accepts void_* types — the same dim fields carry
      * the void's size). */
@@ -1537,6 +1994,7 @@ static void cw_resize_selected (int axis) {
             cw_write_exact (idx, pos);
         }
     }
+    cw_refresh_panels ();
     cw_status_refresh ();
 }
 
@@ -1553,6 +2011,11 @@ static void cw_snap_selected (void) {
         return;
     }
     const int idx = cw_design.selected;
+    int locked = 0;
+    if (cad_get_locked (&cw_design, idx, &locked) == cad_ok && locked) {
+        cw_status_err ("snap refused (part locked)");
+        return;
+    }
     const float saved = cw_design.snap_step;
     cw_design.snap_step = CW_SNAP_STEP;
     cad_set_position (&cw_design, idx, cw_design.parts [idx].position);
@@ -1565,6 +2028,7 @@ static void cw_snap_selected (void) {
         cw_write_exact (idx, pos);
     }
     cw_status_ok ("snapped to the nearest 0.25 m grid point");
+    cw_refresh_panels ();
 }
 
 /* ---- the engine's control scheme (WP4 4.6j) ----------------------------
@@ -1705,7 +2169,13 @@ static void cw_crosshair_grab (void) {
                                 NULL);
     if (picked < 0) {
         cad_select (&cw_design, -1);
+        cw_refresh_panels ();
         cw_status_refresh ();
+        return;
+    }
+    int locked = 0;
+    if (cad_get_locked (&cw_design, picked, &locked) == cad_ok && locked) {
+        cw_status_err ("grab refused (part locked: unlock it in the feature tree)");
         return;
     }
     cad_select (&cw_design, picked);
@@ -1714,7 +2184,24 @@ static void cw_crosshair_grab (void) {
     cw_drag_floor_y = cw_down_extent (&cw_design.parts [picked]);
     cw_drag_offset = vector3_subtraction (cw_design.parts [picked].position, point);
     cw_mode = CW_MODE_CARRY;
+    cw_refresh_panels ();
     cw_status_refresh ();
+}
+
+/* Fit is camera-only navigation: it frames the authored bounds with the
+ * gated view math and never writes a design field. The AABB itself comes
+ * from the model's oriented-extent measurement, so a rotated part cannot
+ * be clipped by a local-dims guess. */
+static void cw_fit_view (void) {
+    vector3 lo, hi;
+    const int rc = cad_measure_bounds (&cw_design, &lo, &hi);
+    if (rc != cad_ok) {
+        cw_status_err ("fit refused");
+        return;
+    }
+    cw_camera = cad_view_fit_bounds (cw_camera, lo, hi, 1.25f);
+    cw_status_ok ("fit view to design bounds");
+    event_log_push (log_info, "CAD view: fit to bounds");
 }
 
 /* ---- input handlers ---------------------------------------------------- */
@@ -1730,6 +2217,8 @@ static void cw_on_press (GtkGestureClick *gesture, gint n_press, gdouble x,
     gtk_widget_grab_focus (cw_gl_area);
     const guint button = gtk_gesture_single_get_current_button (
         GTK_GESTURE_SINGLE (gesture));
+    const GdkModifierType state = gtk_event_controller_get_current_event_state (
+        GTK_EVENT_CONTROLLER (gesture));
     cw_last_x = x;
     cw_last_y = y;
     cw_cursor_x = x;
@@ -1753,19 +2242,50 @@ static void cw_on_press (GtkGestureClick *gesture, gint n_press, gdouble x,
         }
         return;
     }
-    /* MMB (button 2): DESTROY — under the crosshair while locked (the
-     * user's "middle click to destroy the object"), the selection
-     * while unlocked. Both route through cw_delete_index, which
-     * retargets the carry/settle slots BEFORE the model shifts them. */
+    /* MMB (button 2): a clean click DESTROYS as before; a DRAG pans the
+     * camera (the CAD convention). The destroy is deferred to release so
+     * a pan gesture never deletes a part. Pan is viewport-only state. */
     if (button == 2) {
         if (cw_look_locked) {
             cw_crosshair_delete ();
-        } else {
-            cw_delete_selected ();
+            return;
         }
+        cw_panning = 1;
+        cw_nav_moved = 0;
+        cw_nav_start_x = cw_nav_last_x = x;
+        cw_nav_start_y = cw_nav_last_y = y;
         return;
     }
     if (button != 1) { return; }
+    if (!cw_look_locked && (state & GDK_ALT_MASK)) {
+        /* Alt+LMB: orbit about the model target, NOT the first-person
+         * eye-only look. Both are available: the engine look stays on
+         * plain pointer-lock, this is the CAD inspection gesture. */
+        cw_orbiting = 1;
+        cw_nav_start_x = cw_nav_last_x = x;
+        cw_nav_start_y = cw_nav_last_y = y;
+        return;
+    }
+    if (!cw_look_locked && (state & (GDK_CONTROL_MASK | GDK_SHIFT_MASK))) {
+        /* Unlocked modifier-click = explicit multi-select in the
+         * viewport (the feature tree offers the same verbs). Ctrl
+         * toggles a member; Shift adds one. No pointer lock, no carry. */
+        const int picked = cw_pick (x, y, NULL, NULL, NULL);
+        if (picked >= 0) {
+            const int rc = (state & GDK_CONTROL_MASK)
+                ? cad_select_toggle (&cw_design, picked)
+                : cad_select_add (&cw_design, picked);
+            if (rc == cad_ok) {
+                char buf [96];
+                snprintf (buf, sizeof (buf), "selected part %d (multi)", picked);
+                cw_status_ok (buf);
+            }
+        } else if (!(state & GDK_CONTROL_MASK)) {
+            (void) cad_select_clear (&cw_design);
+        }
+        cw_refresh_panels ();
+        return;
+    }
     if (cw_look_locked) {
         /* LOCKED LMB: the engine's grab under the crosshair
          * (drag_weld_press: pick selects, miss clears, grab at the
@@ -1787,10 +2307,19 @@ static void cw_on_release (GtkGestureClick *gesture, gint n_press, gdouble x,
     (void) x;
     (void) y;
     (void) user_data;
+    /* A nav gesture owns its button until release; a MMB press that
+     * never moved is still the old destroy verb. */
+    if (cw_panning) {
+        if (!cw_nav_moved) { cw_delete_selected (); }
+        cw_panning = 0;
+        return;
+    }
+    if (cw_orbiting) { cw_orbiting = 0; return; }
     /* WP4 4.6i: a released CARRY goes through the drop rule (the S4c
      * port — joined at the touch stays, free space falls to rest). */
     if (cw_mode == CW_MODE_CARRY) {
         cw_release_carry ();
+        cw_refresh_panels (); /* one rebuild after the drop, not per frame */
         return;
     }
     cw_mode = CW_MODE_IDLE;
@@ -1807,6 +2336,36 @@ static void cw_on_motion (GtkEventControllerMotion *controller, gdouble x,
     cw_last_y = y;
     cw_cursor_x = x;
     cw_cursor_y = y;
+    if (cw_orbiting) {
+        const float d_x = (float) (x - cw_nav_last_x);
+        const float d_y = (float) (y - cw_nav_last_y);
+        cw_nav_last_x = x;
+        cw_nav_last_y = y;
+        if (fabsf ((float) (x - cw_nav_start_x)) > 3.0f ||
+            fabsf ((float) (y - cw_nav_start_y)) > 3.0f) {
+            cw_nav_moved = 1;
+        }
+        cw_camera = cad_view_orbit (cw_camera, -d_x * 0.35f, -d_y * 0.35f);
+        return;
+    }
+    if (cw_panning) {
+        int w = 0;
+        int h = 0;
+        const float d_x = (float) (x - cw_nav_last_x);
+        const float d_y = (float) (y - cw_nav_last_y);
+        cw_nav_last_x = x;
+        cw_nav_last_y = y;
+        if (fabsf ((float) (x - cw_nav_start_x)) > 3.0f ||
+            fabsf ((float) (y - cw_nav_start_y)) > 3.0f) {
+            cw_nav_moved = 1;
+        }
+        if (cw_widget_pixels (&w, &h) && w > 0 && h > 0) {
+            cw_camera = cad_view_pan_ndc (cw_camera,
+                                          2.0f * d_x / (float) w,
+                                          -2.0f * d_y / (float) h);
+        }
+        return;
+    }
     if (cw_look_locked) {
         /* The pointer is the camera now. With a live relative-pointer
          * lock the absolute coordinates are meaningless (the engine's
@@ -1979,7 +2538,8 @@ static gboolean cw_on_key (GtkEventControllerKey *controller, guint keyval,
         if ((keyval == GDK_KEY_u) || (keyval == GDK_KEY_U)) {
             int rc = cad_undo (&cw_design);
             if (rc == cad_ok) {
-                cw_status_ok ("undo: subtract reverted");
+                cw_status_ok ("undo: last edit reverted");
+                cw_refresh_panels ();
             } else {
                 cw_status_err ("undo: nothing to revert");
             }
@@ -2037,6 +2597,7 @@ static void cw_on_realize (GtkGLArea *area, gpointer user_data) {
     cw_count_cylinder = cw_fill_cylinder (cw_mesh_cylinder);
     cw_count_grid = cw_fill_grid (cw_mesh_grid);
     cw_count_crosshair = cw_fill_crosshair (cw_mesh_crosshair);
+    cw_count_axes = cw_fill_axes (cw_mesh_axes);
     cw_make_vao (cw_mesh_sphere, CW_SPHERE_FLOATS, &cw_vao_sphere,
                  &cw_vbo_sphere, &cw_count_sphere);
     cw_make_vao (cw_mesh_cube, CW_CUBE_FLOATS, &cw_vao_cube, &cw_vbo_cube,
@@ -2047,6 +2608,8 @@ static void cw_on_realize (GtkGLArea *area, gpointer user_data) {
                  &cw_count_grid);
     cw_make_vao (cw_mesh_crosshair, CW_CROSSHAIR_FLOATS, &cw_vao_crosshair,
                  &cw_vbo_crosshair, &cw_count_crosshair);
+    cw_make_vao (cw_mesh_axes, CW_AXES_FLOATS, &cw_vao_axes, &cw_vbo_axes,
+                 &cw_count_axes);
 }
 
 static void cw_gl_release (void) {
@@ -2055,14 +2618,14 @@ static void cw_gl_release (void) {
         gtk_gl_area_make_current (GTK_GL_AREA (cw_gl_area));
         if (gtk_gl_area_get_error (GTK_GL_AREA (cw_gl_area)) == NULL) {
             if (cw_program) { glDeleteProgram (cw_program); }
-            const GLuint vaos [5] = {cw_vao_sphere, cw_vao_cube,
+            const GLuint vaos [6] = {cw_vao_sphere, cw_vao_cube,
                                      cw_vao_cylinder, cw_vao_grid,
-                                     cw_vao_crosshair};
-            const GLuint vbos [5] = {cw_vbo_sphere, cw_vbo_cube,
+                                     cw_vao_crosshair, cw_vao_axes};
+            const GLuint vbos [6] = {cw_vbo_sphere, cw_vbo_cube,
                                      cw_vbo_cylinder, cw_vbo_grid,
-                                     cw_vbo_crosshair};
-            glDeleteVertexArrays (5, vaos);
-            glDeleteBuffers (5, vbos);
+                                     cw_vbo_crosshair, cw_vbo_axes};
+            glDeleteVertexArrays (6, vaos);
+            glDeleteBuffers (6, vbos);
         }
     }
     cw_program = 0;
@@ -2071,6 +2634,36 @@ static void cw_gl_release (void) {
     cw_vao_cylinder = 0; cw_vbo_cylinder = 0; cw_count_cylinder = 0;
     cw_vao_grid = 0; cw_vbo_grid = 0; cw_count_grid = 0;
     cw_vao_crosshair = 0; cw_vbo_crosshair = 0; cw_count_crosshair = 0;
+    cw_vao_axes = 0; cw_vbo_axes = 0; cw_count_axes = 0;
+}
+
+/* Authored per-part colour is the truth; the type palette is only the
+ * default look for the neutral (0.5,0.5,0.5) value the grammar stamps on
+ * a fresh part. Voids keep their dimmed tint so absence still reads as
+ * absence. */
+static void cw_part_color (const mig_part *p, int index, float out [3]) {
+    vector3 authored = {0.5f, 0.5f, 0.5f};
+    if (cad_get_part_color (&cw_design, index, &authored) != cad_ok) {
+        authored = (vector3) {0.5f, 0.5f, 0.5f};
+    }
+    const int neutral = fabsf (authored.x - 0.5f) < 1e-3f &&
+                        fabsf (authored.y - 0.5f) < 1e-3f &&
+                        fabsf (authored.z - 0.5f) < 1e-3f;
+    if (neutral) {
+        const mig_part_type g = cw_geom_twin (p -> type);
+        if (g == mig_part_sphere) {
+            out [0] = 0.36f; out [1] = 0.55f; out [2] = 0.90f;
+        } else if (g == mig_part_cube) {
+            out [0] = 0.40f; out [1] = 0.72f; out [2] = 0.45f;
+        } else {
+            out [0] = 0.90f; out [1] = 0.60f; out [2] = 0.30f;
+        }
+    } else {
+        out [0] = authored.x; out [1] = authored.y; out [2] = authored.z;
+    }
+    if (p -> type >= mig_part_void_sphere) {
+        out [0] *= 0.45f; out [1] *= 0.45f; out [2] *= 0.45f;
+    }
 }
 
 static gboolean cw_on_render (GtkGLArea *area, GdkGLContext *context,
@@ -2090,7 +2683,16 @@ static gboolean cw_on_render (GtkGLArea *area, GdkGLContext *context,
     cw_mat4 proj;
     cw_mat4 vp;
     cw_mat_look_at (view, &cw_camera);
-    cw_mat_perspective (proj, cw_camera.fov_y_deg, cw_camera.aspect, 0.05f, 200.0f);
+    int ortho = 0;
+    (void) cad_get_ortho (&cw_design, &ortho);
+    if (ortho) {
+        const float half_h = cw_camera.distance * tanf (
+            cw_camera.fov_y_deg * (float) MATH_PI / 360.0f);
+        cw_mat_orthographic (proj, half_h, cw_camera.aspect, 0.05f, 200.0f);
+    } else {
+        cw_mat_perspective (proj, cw_camera.fov_y_deg, cw_camera.aspect,
+                            0.05f, 200.0f);
+    }
     cw_mat_multiply (vp, proj, view);
     glUseProgram (cw_program);
     glUniformMatrix4fv (cw_u_viewproj, 1, GL_FALSE, vp);
@@ -2104,40 +2706,50 @@ static gboolean cw_on_render (GtkGLArea *area, GdkGLContext *context,
     glUniform3fv (cw_u_color, 1, grid_col);
     glUniform1f (cw_u_selected, 0.0f);
     glUniform1f (cw_u_unlit, 1.0f);
-    glBindVertexArray (cw_vao_grid);
-    glDrawArrays (GL_LINES, 0, (GLint) cw_count_grid);
+    if (cw_show_grid) {
+        glBindVertexArray (cw_vao_grid);
+        glDrawArrays (GL_LINES, 0, (GLint) cw_count_grid);
+        /* World axes: X red, Y green, Z blue. Three 2-vertex draws from
+         * one VAO — the origin marker that makes standard views legible. */
+        glBindVertexArray (cw_vao_axes);
+        const float axis_colors [3][3] = {{0.85f, 0.30f, 0.30f},
+                                          {0.30f, 0.80f, 0.40f},
+                                          {0.35f, 0.50f, 0.95f}};
+        for (int axis = 0; axis < 3; axis++) {
+            glUniform3fv (cw_u_color, 1, axis_colors [axis]);
+            glDrawArrays (GL_LINES, axis * 2, 2);
+        }
+    }
     /* the parts */
     glUniform1f (cw_u_unlit, 0.0f);
     for (int i = 0; i < cw_design.count; i++) {
         const mig_part *p = &cw_design.parts [i];
+        int visible = 1;
+        if (cad_get_visible (&cw_design, i, &visible) != cad_ok || !visible) {
+            continue; /* editor-only hide: still in the model, not in the view */
+        }
         /* WP7 7.0b: a void record shares its twin's geometry — draw the
          * twin mesh/scale but dim the color so a cavity reads as
          * absence, never as material. */
-        const int is_void = p -> type >= mig_part_void_sphere;
         const mig_part_type g = cw_geom_twin (p -> type);
         vector3 scale = {1.0f, 1.0f, 1.0f};
         float color [3] = {0.5f, 0.5f, 0.5f};
+        cw_part_color (p, i, color);
         GLuint vao = cw_vao_sphere;
         int count = cw_count_sphere;
         if (g == mig_part_sphere) {
             scale = (vector3) {p -> radius, p -> radius, p -> radius};
             vao = cw_vao_sphere;
             count = cw_count_sphere;
-            color [0] = 0.36f; color [1] = 0.55f; color [2] = 0.90f;
         } else if (g == mig_part_cube) {
             scale = p -> half_extensions;
             vao = cw_vao_cube;
             count = cw_count_cube;
-            color [0] = 0.40f; color [1] = 0.72f; color [2] = 0.45f;
         } else {
             /* axle LOCAL X: X extent = half length, Y/Z = radius */
             scale = (vector3) {p -> cylinder_half_length, p -> radius, p -> radius};
             vao = cw_vao_cylinder;
             count = cw_count_cylinder;
-            color [0] = 0.90f; color [1] = 0.60f; color [2] = 0.30f;
-        }
-        if (is_void) {
-            color [0] *= 0.45f; color [1] *= 0.45f; color [2] *= 0.45f;
         }
         const vector3 inv_scale = {1.0f / scale.x, 1.0f / scale.y, 1.0f / scale.z};
         cw_mat4 model;
@@ -2145,7 +2757,9 @@ static gboolean cw_on_render (GtkGLArea *area, GdkGLContext *context,
         glUniformMatrix4fv (cw_u_model, 1, GL_FALSE, model);
         glUniform3fv (cw_u_inv_scale, 1, &inv_scale.x);
         glUniform3fv (cw_u_color, 1, color);
-        glUniform1f (cw_u_selected, (i == cw_design.selected) ? 1.0f : 0.0f);
+        glUniform1f (cw_u_selected,
+                     (i == cw_design.selected ||
+                      cad_selection_contains (&cw_design, i)) ? 1.0f : 0.0f);
         glBindVertexArray (vao);
         glDrawArrays (GL_TRIANGLES, 0, (GLint) count);
     }
@@ -2224,6 +2838,7 @@ static void cw_on_destroy (GtkWidget *widget, gpointer user_data) {
      * state tied to this window's surface and the handlers below
      * null it. */
     cw_look_unlock ();
+    cad_menus_set_level (0); /* no menu may outlive its owning window */
     if (cw_timeout_id) {
         g_source_remove (cw_timeout_id);
         cw_timeout_id = 0;
@@ -2234,6 +2849,12 @@ static void cw_on_destroy (GtkWidget *widget, gpointer user_data) {
     cw_name_entry = NULL;
     cw_spec_dropdown = NULL;
     cw_status_label = NULL;
+    cw_tree = NULL;
+    cw_prop_title = NULL; cw_prop_detail = NULL;
+    cw_prop_pos [0] = NULL; cw_prop_pos [1] = NULL; cw_prop_pos [2] = NULL;
+    cw_prop_dims = NULL; cw_prop_mass = NULL; cw_prop_name = NULL;
+    cw_prop_color = NULL; cw_prop_visible = NULL; cw_prop_locked = NULL;
+    cw_grid_check = NULL;
     cw_mode = CW_MODE_IDLE;
     cw_drag_part = -1;
     /* WP4 4.6i: nothing may survive a close pointing at the design —
@@ -2245,6 +2866,7 @@ static void cw_on_destroy (GtkWidget *widget, gpointer user_data) {
      * cw_look_unlock already ran above; this covers a destroy that
      * skipped it). */
     cw_look_locked = 0;
+    cw_orbiting = 0; cw_panning = 0; cw_nav_moved = 0;
     cw_kill_move_latches ();
 }
 
@@ -2287,6 +2909,27 @@ static void cw_on_name_activate (GtkEntry *entry, gpointer user_data) {
     (void) entry;
     (void) user_data;
     cw_rename_from_entry ();
+}
+
+/* GUI buttons are thin: every semantic action goes through the headless
+ * menu logic, and fit/grid are camera-only navigation helpers. */
+static void cw_on_action_button (GtkButton *button, gpointer user_data) {
+    (void) button;
+    (void) cad_menus_apply_action ((cad_menu_action) GPOINTER_TO_INT (user_data));
+}
+
+static void cw_on_fit_clicked (GtkButton *button, gpointer user_data) {
+    (void) button;
+    (void) user_data;
+    cw_fit_view ();
+}
+
+static void cw_on_grid_toggle (GtkToggleButton *button, gpointer user_data) {
+    (void) user_data;
+    cw_show_grid = gtk_toggle_button_get_active (button) ? 1 : 0;
+    if (cw_gl_area && GTK_IS_WIDGET (cw_gl_area)) {
+        gtk_gl_area_queue_render (GTK_GL_AREA (cw_gl_area));
+    }
 }
 
 /* ---- the window -------------------------------------------------------- */
@@ -2370,7 +3013,8 @@ void cad_window_toggle (void) {
         GtkCssProvider *css = gtk_css_provider_new ();
         gtk_css_provider_load_from_string (css,
             "#mpe-cad-window { background: rgba(16,17,22,0.96); }\n"
-            "#mpe-cad-window label { color: #e8e8f0; font-size: 12px; }\n");
+            "#mpe-cad-window label { color: #e8e8f0; font-size: 12px; }\n"
+            "#mpe-cad-window .cad-selected { background: rgba(72,112,190,0.55); }\n");
         gtk_style_context_add_provider_for_display (
             gdk_display_get_default (), GTK_STYLE_PROVIDER (css),
             GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
@@ -2417,7 +3061,63 @@ void cad_window_toggle (void) {
     gtk_widget_set_margin_start (cw_status_label, 8);
     gtk_widget_set_margin_end (cw_status_label, 8);
 
-    /* the viewport */
+    /* Phase 2 workspace: feature tree | viewport | properties. All three
+     * panes read the ONE design; none of them owns a copy. */
+    GtkWidget *workspace = gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 6);
+    gtk_widget_set_hexpand (workspace, TRUE);
+    gtk_widget_set_vexpand (workspace, TRUE);
+
+    /* LEFT: the feature tree. Ctrl-click toggles a member, Shift-click
+     * adds one, plain click selects exclusively — the same model verbs
+     * the viewport modifier-clicks use. */
+    GtkWidget *left = gtk_box_new (GTK_ORIENTATION_VERTICAL, 4);
+    gtk_widget_set_size_request (left, 230, -1);
+    GtkWidget *tree_label = gtk_label_new ("Features  (click / Shift+add / Ctrl+toggle)");
+    gtk_label_set_xalign (GTK_LABEL (tree_label), 0.0f);
+    gtk_box_append (GTK_BOX (left), tree_label);
+    cw_tree = gtk_list_box_new ();
+    gtk_list_box_set_selection_mode (GTK_LIST_BOX (cw_tree), GTK_SELECTION_NONE);
+    GtkWidget *tree_scroll = gtk_scrolled_window_new ();
+    gtk_scrolled_window_set_min_content_width (
+        GTK_SCROLLED_WINDOW (tree_scroll), 220);
+    gtk_scrolled_window_set_child (GTK_SCROLLED_WINDOW (tree_scroll), cw_tree);
+    gtk_widget_set_vexpand (tree_scroll, TRUE);
+    gtk_box_append (GTK_BOX (left), tree_scroll);
+
+    /* CENTER: navigation toolbar + the GL viewport. */
+    GtkWidget *center = gtk_box_new (GTK_ORIENTATION_VERTICAL, 4);
+    gtk_widget_set_hexpand (center, TRUE);
+    GtkWidget *viewbar = gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 4);
+    struct { const char *label; cad_menu_action action; } actions [] = {
+        {"Fit", CAD_MENU_ACTION_NONE},
+        {"ISO", CAD_MENU_VIEW_ISO},
+        {"Front", CAD_MENU_VIEW_FRONT},
+        {"Top", CAD_MENU_VIEW_TOP},
+        {"Right", CAD_MENU_VIEW_RIGHT},
+        {"Ortho", CAD_MENU_ORTHO_TOGGLE},
+        {"All", CAD_MENU_SEL_ALL},
+        {"Clear", CAD_MENU_SEL_CLEAR},
+        {"Undo", CAD_MENU_UNDO},
+        {"Redo", CAD_MENU_REDO}
+    };
+    for (guint i = 0; i < G_N_ELEMENTS (actions); i++) {
+        GtkWidget *btn = gtk_button_new_with_label (actions [i].label);
+        if (i == 0) {
+            g_signal_connect (btn, "clicked", G_CALLBACK (cw_on_fit_clicked), NULL);
+        } else {
+            g_signal_connect (btn, "clicked", G_CALLBACK (cw_on_action_button),
+                              GINT_TO_POINTER ((int) actions [i].action));
+        }
+        gtk_box_append (GTK_BOX (viewbar), btn);
+    }
+    cw_grid_check = gtk_check_button_new_with_label ("Grid / axes");
+    gtk_toggle_button_set_active (GTK_TOGGLE_BUTTON (cw_grid_check),
+                                  cw_show_grid != 0);
+    g_signal_connect (cw_grid_check, "toggled", G_CALLBACK (cw_on_grid_toggle),
+                      NULL);
+    gtk_box_append (GTK_BOX (viewbar), cw_grid_check);
+    gtk_box_append (GTK_BOX (center), viewbar);
+
     cw_gl_area = gtk_gl_area_new ();
     gtk_gl_area_set_has_depth_buffer (GTK_GL_AREA (cw_gl_area), TRUE);
     gtk_gl_area_set_allowed_apis (GTK_GL_AREA (cw_gl_area), GDK_GL_API_GL);
@@ -2440,15 +3140,160 @@ void cad_window_toggle (void) {
         GTK_EVENT_CONTROLLER_SCROLL_BOTH_AXES);
     g_signal_connect (scroll, "scroll", G_CALLBACK (cw_on_scroll), NULL);
     gtk_widget_add_controller (cw_gl_area, scroll);
+    gtk_box_append (GTK_BOX (center), cw_gl_area);
+
+    /* RIGHT: the property inspector. Name, colour and visibility/lock are
+     * editable model properties; geometry/analysis are read-only mirrors
+     * (the menu verbs own every geometry edit). */
+    GtkWidget *right = gtk_box_new (GTK_ORIENTATION_VERTICAL, 4);
+    gtk_widget_set_size_request (right, 270, -1);
+    cw_prop_title = gtk_label_new ("No part selected");
+    gtk_label_set_xalign (GTK_LABEL (cw_prop_title), 0.0f);
+    cw_prop_detail = gtk_label_new ("-");
+    gtk_label_set_xalign (GTK_LABEL (cw_prop_detail), 0.0f);
+    gtk_label_set_wrap (GTK_LABEL (cw_prop_detail), TRUE);
+    gtk_box_append (GTK_BOX (right), cw_prop_title);
+    gtk_box_append (GTK_BOX (right), cw_prop_detail);
+    GtkWidget *sep = gtk_separator_new (GTK_ORIENTATION_HORIZONTAL);
+    gtk_box_append (GTK_BOX (right), sep);
+
+    gtk_box_append (GTK_BOX (right), gtk_label_new ("Name tag (Enter to apply)"));
+    cw_prop_name = gtk_entry_new ();
+    gtk_entry_set_placeholder_text (GTK_ENTRY (cw_prop_name), "part tag");
+    g_signal_connect (cw_prop_name, "activate", G_CALLBACK (cw_on_prop_name), NULL);
+    gtk_box_append (GTK_BOX (right), cw_prop_name);
+
+    GtkWidget *color_row = gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 6);
+    gtk_box_append (GTK_BOX (color_row), gtk_label_new ("Colour"));
+    GtkColorDialog *color_dialog = gtk_color_dialog_new ();
+    gtk_color_dialog_set_title (color_dialog, "Part colour");
+    cw_prop_color = gtk_color_dialog_button_new (color_dialog);
+    g_object_unref (color_dialog);
+    g_signal_connect (cw_prop_color, "notify::rgba",
+                      G_CALLBACK (cw_on_prop_color), NULL);
+    gtk_box_append (GTK_BOX (color_row), cw_prop_color);
+    gtk_box_append (GTK_BOX (right), color_row);
+
+    gtk_box_append (GTK_BOX (right), gtk_label_new ("Position (m)"));
+    const char *axes [3] = {"X", "Y", "Z"};
+    for (int a = 0; a < 3; a++) {
+        GtkWidget *spin = gtk_spin_button_new_with_range (-1000.0, 1000.0, 0.05);
+        gtk_widget_set_tooltip_text (spin, axes [a]);
+        g_signal_connect (spin, "value-changed", G_CALLBACK (cw_on_pos_spin),
+                          GINT_TO_POINTER (a));
+        cw_prop_pos [a] = spin;
+        gtk_box_append (GTK_BOX (right), spin);
+    }
+    cw_prop_dims = gtk_label_new ("-");
+    gtk_label_set_xalign (GTK_LABEL (cw_prop_dims), 0.0f);
+    cw_prop_mass = gtk_label_new ("-");
+    gtk_label_set_xalign (GTK_LABEL (cw_prop_mass), 0.0f);
+    gtk_box_append (GTK_BOX (right), cw_prop_dims);
+    gtk_box_append (GTK_BOX (right), cw_prop_mass);
+
+    GtkWidget *flag_row = gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 6);
+    cw_prop_visible = gtk_check_button_new_with_label ("Visible");
+    g_signal_connect (cw_prop_visible, "toggled", G_CALLBACK (cw_on_prop_flag),
+                      GINT_TO_POINTER (1));
+    cw_prop_locked = gtk_check_button_new_with_label ("Locked");
+    g_signal_connect (cw_prop_locked, "toggled", G_CALLBACK (cw_on_prop_flag),
+                      GINT_TO_POINTER (0));
+    gtk_box_append (GTK_BOX (flag_row), cw_prop_visible);
+    gtk_box_append (GTK_BOX (flag_row), cw_prop_locked);
+    gtk_box_append (GTK_BOX (right), flag_row);
+
+    /* Phase 3 tool group: numbers go INTO the headless subtract helpers;
+     * the derived readout comes back out of the headless analysis report.
+     * No grammar field is added — a subtraction is just authored cubes. */
+    gtk_box_append (GTK_BOX (right),
+                    gtk_separator_new (GTK_ORIENTATION_HORIZONTAL));
+    gtk_box_append (GTK_BOX (right),
+                    gtk_label_new ("Subtract tool (cube target)"));
+    GtkWidget *target_row = gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 4);
+    gtk_box_append (GTK_BOX (target_row), gtk_label_new ("Target #"));
+    cw_tool_target = gtk_spin_button_new_with_range (
+        0.0, (gdouble) CAD_MAX_PARTS - 1.0, 1.0);
+    gtk_spin_button_set_digits (GTK_SPIN_BUTTON (cw_tool_target), 0);
+    gtk_widget_set_tooltip_text (
+        cw_tool_target, "Part index (defaults to selection); must be a cube");
+    gtk_box_append (GTK_BOX (target_row), cw_tool_target);
+    gtk_box_append (GTK_BOX (right), target_row);
+
+    gtk_box_append (GTK_BOX (right), gtk_label_new ("Void centre (target-local m)"));
+    GtkWidget *center_row = gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 4);
+    gtk_box_append (GTK_BOX (right),
+                    gtk_label_new ("Void half-extents (m)"));
+    GtkWidget *half_row = gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 4);
+    for (int a = 0; a < 3; a++) {
+        GtkWidget *center_spin = gtk_spin_button_new_with_range (
+            -10.0, 10.0, 0.05);
+        gtk_spin_button_set_digits (GTK_SPIN_BUTTON (center_spin), 3);
+        gtk_widget_set_tooltip_text (center_spin, "Void centre coordinate");
+        cw_tool_center [a] = center_spin;
+        gtk_box_append (GTK_BOX (center_row), gtk_label_new (axes [a]));
+        gtk_box_append (GTK_BOX (center_row), center_spin);
+
+        GtkWidget *half_spin = gtk_spin_button_new_with_range (0.0, 10.0, 0.05);
+        gtk_spin_button_set_digits (GTK_SPIN_BUTTON (half_spin), 3);
+        gtk_spin_button_set_value (GTK_SPIN_BUTTON (half_spin), 0.25);
+        gtk_widget_set_tooltip_text (half_spin, "Void half-extent");
+        cw_tool_half [a] = half_spin;
+        gtk_box_append (GTK_BOX (half_row), gtk_label_new (axes [a]));
+        gtk_box_append (GTK_BOX (half_row), half_spin);
+    }
+    gtk_box_append (GTK_BOX (right), center_row);
+    gtk_box_append (GTK_BOX (right), half_row);
+
+    GtkWidget *radius_row = gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 4);
+    gtk_box_append (GTK_BOX (radius_row), gtk_label_new ("Sphere radius"));
+    cw_tool_radius = gtk_spin_button_new_with_range (0.0, 10.0, 0.05);
+    gtk_spin_button_set_digits (GTK_SPIN_BUTTON (cw_tool_radius), 3);
+    gtk_spin_button_set_value (GTK_SPIN_BUTTON (cw_tool_radius), 0.5);
+    gtk_widget_set_tooltip_text (
+        cw_tool_radius, "Inscribed cube envelope; never removes more");
+    gtk_box_append (GTK_BOX (radius_row), cw_tool_radius);
+    gtk_box_append (GTK_BOX (right), radius_row);
+
+    GtkWidget *tool_buttons = gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 4);
+    GtkWidget *box_btn = gtk_button_new_with_label ("Subtract box");
+    g_signal_connect (box_btn, "clicked", G_CALLBACK (cw_on_subtract_box), NULL);
+    GtkWidget *sphere_btn = gtk_button_new_with_label ("Subtract sphere");
+    g_signal_connect (sphere_btn, "clicked",
+                      G_CALLBACK (cw_on_subtract_sphere), NULL);
+    gtk_box_append (GTK_BOX (tool_buttons), box_btn);
+    gtk_box_append (GTK_BOX (tool_buttons), sphere_btn);
+    gtk_box_append (GTK_BOX (right), tool_buttons);
+
+    gtk_box_append (GTK_BOX (right),
+                    gtk_separator_new (GTK_ORIENTATION_HORIZONTAL));
+    gtk_box_append (GTK_BOX (right),
+                    gtk_label_new ("Analysis (derived; never saved)"));
+    cw_analysis_label = gtk_label_new ("-");
+    gtk_label_set_xalign (GTK_LABEL (cw_analysis_label), 0.0f);
+    gtk_label_set_wrap (GTK_LABEL (cw_analysis_label), TRUE);
+    gtk_box_append (GTK_BOX (right), cw_analysis_label);
+
+    /* The inspector is now taller than a bare property pane; keep it
+     * scrollable without changing which design any widget reads. */
+    GtkWidget *right_scroll = gtk_scrolled_window_new ();
+    gtk_scrolled_window_set_min_content_width (
+        GTK_SCROLLED_WINDOW (right_scroll), 270);
+    gtk_scrolled_window_set_child (GTK_SCROLLED_WINDOW (right_scroll), right);
+    gtk_widget_set_vexpand (right_scroll, TRUE);
+
+    gtk_box_append (GTK_BOX (workspace), left);
+    gtk_box_append (GTK_BOX (workspace), center);
+    gtk_box_append (GTK_BOX (workspace), right_scroll);
 
     GtkWidget *box = gtk_box_new (GTK_ORIENTATION_VERTICAL, 4);
     gtk_box_append (GTK_BOX (box), bar);
     gtk_box_append (GTK_BOX (box), cw_status_label);
-    gtk_box_append (GTK_BOX (box), cw_gl_area);
+    gtk_box_append (GTK_BOX (box), workspace);
     gtk_window_set_child (GTK_WINDOW (cw_window), box);
 
     cw_timeout_id = g_timeout_add (16, cw_tick, NULL);
     cw_refresh_dropdown ();
+    cw_refresh_panels ();
     cw_status_refresh ();
     gtk_window_present (GTK_WINDOW (cw_window));
     g_idle_add (cw_focus_viewport_idle, NULL);
@@ -2456,4 +3301,10 @@ void cad_window_toggle (void) {
 
 int cad_window_active (void) {
     return (cw_window != NULL) ? 1 : 0;
+}
+
+cad_design *cad_window_design (void) {
+    /* The window owns ONE design; menus and tests get a borrowed pointer,
+     * never a second design or a snapshot that could go stale. */
+    return cw_design_ready ? &cw_design : NULL;
 }

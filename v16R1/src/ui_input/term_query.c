@@ -80,6 +80,7 @@ void cmd_find (int argc, char **argv) {
         term_err ("usage: find /obj [-type t] [-mass v] [-sleeping] [-awake] [-static] [-dynamic]\n");
         return;
     } int filter_type = -1;
+    int hull_kind_filter = -1;
     float mass_exact = -1.0f;
     float mass_greater = -1.0f;
     float mass_less = -1.0f;
@@ -90,7 +91,13 @@ void cmd_find (int argc, char **argv) {
     for (int i = 1; i < argc; i++) {
         if (term_str_eq (argv [i], "-type") && (i + 1 < argc)) {
             i++;
-            if (term_str_eq (argv [i], "sphere") || term_str_eq (argv [i], "sph")) { filter_type = 0; } else if (term_str_eq (argv [i], "cube")) { filter_type = 1; }
+            const char *wanted = argv [i];
+            const int named_hull = mpe_hull_kind_from_name (wanted);
+            if (term_str_eq (wanted, "sphere") || term_str_eq (wanted, "sph")) { filter_type = 0; }
+            else if (term_str_eq (wanted, "cube")) { filter_type = 1; }
+            else if (term_str_eq (wanted, "cyl")) { filter_type = 2; }
+            else if (named_hull >= 0) { filter_type = 3; hull_kind_filter = named_hull; }
+            else if (term_str_eq (wanted, "hull")) { filter_type = 3; hull_kind_filter = -1; }
         } else if (term_str_eq (argv [i], "-mass") && (i + 1 < argc)) {
             i++;
             const char *val = argv [i];
@@ -109,6 +116,9 @@ void cmd_find (int argc, char **argv) {
         rigidbody *rb = &(physics_world_get_primary () -> bodies) [object_index];
         if ((filter_type == 0) && (rb -> type != object_sphere)) { continue; }
         if ((filter_type == 1) && (rb -> type != object_cube)) { continue; }
+        if ((filter_type == 2) && (rb -> type != object_cylinder)) { continue; }
+        if ((filter_type == 3) && (rb -> type != object_hull)) { continue; }
+        if ((hull_kind_filter >= 0) && (rb -> hull_kind != hull_kind_filter)) { continue; }
         if ((mass_exact >= 0.0f) && (fabsf (rb -> mass - mass_exact) > 0.001f)) { continue; }
         if ((mass_greater >= 0.0f) && (rb -> mass <= mass_greater)) { continue; }
         if ((mass_less >= 0.0f) && (rb -> mass >= mass_less)) { continue; }

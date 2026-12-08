@@ -123,6 +123,10 @@ static inline int mpe_is_path_sep (char c) {
 /* uses one mapping, memory orders map 1:1.                            */
 /* ------------------------------------------------------------------ */
 #ifdef MPE_HAS_GNUC_ATTR
+/* GNU __atomic_* builtins take plain scalar pointers; clang rejects an
+ * _Atomic-qualified pointer here, so the type is intentionally plain on
+ * this path. C11 fallback needs the _Atomic qualifier. */
+#define MPE_ATOMIC_TYPE(type) type
 #define MPE_ATOMIC_LOAD_n(p, mo) __atomic_load_n ((p), (mo))
 #define MPE_ATOMIC_STORE_n(p, v, mo) __atomic_store_n ((p), (v), (mo))
 #define MPE_ATOMIC_FETCH_ADD(p, v, mo) __atomic_fetch_add ((p), (v), (mo))
@@ -133,6 +137,7 @@ static inline int mpe_is_path_sep (char c) {
 #define MPE_ATOMIC_ACQ_REL 4
 #else
 #include <stdatomic.h>
+#define MPE_ATOMIC_TYPE(type) _Atomic type
 #define MPE_ATOMIC_LOAD_n(p, mo) atomic_load ((p))
 #define MPE_ATOMIC_STORE_n(p, v, mo) atomic_store ((p), (v))
 #define MPE_ATOMIC_FETCH_ADD(p, v, mo) atomic_fetch_add_explicit ((p), (v), (mo))

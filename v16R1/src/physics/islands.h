@@ -1,7 +1,9 @@
 /* Solver islands (contact-graph connected components).
  *
- * Bodies joined by a broadphase pair or an active revolute joint belong to
- * the same island. The iteration loop skips islands whose every dynamic
+ * Bodies joined by a CONFIRMED contact manifold or an active joint belong
+ * to the same island. Broadphase candidates are not contacts: unioning them
+ * merged independent bodies, kept unrelated sleepers awake and enlarged
+ * solver batches. The iteration loop skips islands whose every dynamic
  * member sleeps: their solves are exact no-ops (zero velocity, zeroed
  * inverses), so skipping changes nothing but time.
  *
@@ -20,7 +22,8 @@
 #include "broadphase.h"
 #include <stdbool.h>
 struct physics_world;
-void islands_build (struct physics_world *world, broadphase_pair *pairs, int pair_count);
+struct collision_data;
+void islands_build (struct physics_world *world, const struct collision_data *manifolds, int manifold_count);
 int islands_count (const struct physics_world *world);
 /* Island id of a member body, or -1 for foreign pointers. */
 int islands_body_island (struct physics_world *world, rigidbody *body);

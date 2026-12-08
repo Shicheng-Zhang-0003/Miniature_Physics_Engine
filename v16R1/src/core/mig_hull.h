@@ -215,6 +215,40 @@ mig_hull_err mig_hull_build_pyr3_equilateral (double s, double h,
                                               mig_hull_point_set *out);
 extern const int mig_hull_pyr3_faces [MIG_HULL_PYR3_FACES * 3];
 
+/* ---- APPENDED n-gonal ring family (exact-literal n=3,4 subset) ----
+ * The trig-exception ruling is NOT granted: these builders use only exact
+ * algebraic literals (√3/2 etc), never a runtime sin/cos or π. n=3 and
+ * n=4 are the two closed-form cases the prism/pyramid study fixes; larger
+ * rings must wait for an explicit ruling. Every builder writes the point
+ * set ONLY on success, refuses bad n / non-finite / non-positive dims, and
+ * ships an outward-wound triangle table validated by mig_hull_mesh_props.
+ * `s` is the base edge, `h` the axial extent; frustum `top_scale` scales
+ * the top ring about the base centroid (1 = prism, 0 = pyramid). */
+#define MIG_HULL_FRUSTUM3_VERTS 6
+#define MIG_HULL_FRUSTUM3_FACES 8
+#define MIG_HULL_FRUSTUM4_VERTS 8
+#define MIG_HULL_FRUSTUM4_FACES 12
+#define MIG_HULL_PYRAMIDN3_VERTS 4
+#define MIG_HULL_PYRAMIDN3_FACES 4
+#define MIG_HULL_PYRAMIDN4_VERTS 5
+#define MIG_HULL_PYRAMIDN4_FACES 6
+#define MIG_HULL_BIPYRAMID3_VERTS 5
+#define MIG_HULL_BIPYRAMID3_FACES 6
+#define MIG_HULL_BIPYRAMID4_VERTS 6
+#define MIG_HULL_BIPYRAMID4_FACES 8
+mig_hull_err mig_hull_build_frustum_n (int n, double s, double h, double top_scale,
+                                       mig_hull_point_set *out);
+extern const int mig_hull_frustum3_faces [MIG_HULL_FRUSTUM3_FACES * 3];
+extern const int mig_hull_frustum4_faces [MIG_HULL_FRUSTUM4_FACES * 3];
+mig_hull_err mig_hull_build_pyramid_n (int n, double s, double h,
+                                       mig_hull_point_set *out);
+extern const int mig_hull_pyramidn3_faces [MIG_HULL_PYRAMIDN3_FACES * 3];
+extern const int mig_hull_pyramidn4_faces [MIG_HULL_PYRAMIDN4_FACES * 3];
+mig_hull_err mig_hull_build_bipyramid_n (int n, double s, double h,
+                                         mig_hull_point_set *out);
+extern const int mig_hull_bipyramid3_faces [MIG_HULL_BIPYRAMID3_FACES * 3];
+extern const int mig_hull_bipyramid4_faces [MIG_HULL_BIPYRAMID4_FACES * 3];
+
 /* Regular icosahedron, edge a > 0, centred at the origin: the classic
  * (0,±1,±φ) permutation vertex set scaled by a/2 (unscaled edge 2),
  * circumradius Rc = (a/2)·√((5+√5)/2), V = (5/12)(3+√5)a³,

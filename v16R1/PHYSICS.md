@@ -1,4 +1,4 @@
-# MPE Physics — v15S
+# MPE Physics — v16R1
 
 > Every equation, integrator, solver stage, and collision test in the engine,
 > derived and stated exactly as implemented. This is the authoritative
@@ -498,8 +498,9 @@ byte-identical normalized output -- gate 4.2 pins it.
 Frozen OUT of v1 (decisions, not omissions; see MIG_SPEC.md for dated
 amendments): joints between objects; per-part `no_collide` (stays body-level);
 velocity/sleep/static/kinematic authoring (WP3 scene persistence owns dynamic
-state); convex hull mesh/scene portability still limited (`SVF06` refuses
-hulls at scene save); principal-axis display (plan 4.4 named TODO); units
+state); arbitrary convex hull mesh import remains out of scope (scene v203
+persists catalog hull kinds; v202-and-older files with type 5 still fail
+closed with `SVF06`); principal-axis display (plan 4.4 named TODO); units
 other than metres/kilograms/seconds; multiple objects per file.
 
 v2 amendment (WP7 7.0d): `void_sphere/void_cube/void_cylinder` part types with

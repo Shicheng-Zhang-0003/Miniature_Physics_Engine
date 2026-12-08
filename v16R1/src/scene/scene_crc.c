@@ -81,12 +81,11 @@ static uint32_t hash_float_le (uint32_t crc, float f) {
     } return hash_u32_le (crc, u);
 }
 uint32_t physics_world_hash_state (const struct physics_world *world) {
-    /* DESPOT-2026-10-07 P2-2: hashes pos/vel/orient/ids ONLY. Omits angular
-     * velocity, mass/inverse_mass, sleep/kinematic/static flags, force
-     * accumulators, joints/constraints, next_object_id/revision. Two worlds
-     * differing only in spin, mass or hinge state hash EQUAL — the lockstep
-     * desync detector is blind to those classes. Documented, not widened:
-     * widening changes every golden hash. Use for translation lockstep only. */
+    /* Hashes the kinematic state used for lockstep/desync detection:
+     * ids/generation/type, position, linear velocity, angular velocity, and
+     * orientation. Still omits mass/inverse_mass, sleep/kinematic/static
+     * flags, force accumulators, joints/constraints, and
+     * next_object_id/revision, so it is not a full-world fingerprint. */
     if (!world || !world -> bodies || world -> body_count <= 0) { return 0u; }
     uint32_t crc = 0xFFFFFFFFu;
     crc = hash_u32_le (crc, (uint32_t) world -> body_count);
@@ -101,6 +100,9 @@ uint32_t physics_world_hash_state (const struct physics_world *world) {
         crc = hash_float_le (crc, rb -> velocity.x);
         crc = hash_float_le (crc, rb -> velocity.y);
         crc = hash_float_le (crc, rb -> velocity.z);
+        crc = hash_float_le (crc, rb -> angular_velocity.x);
+        crc = hash_float_le (crc, rb -> angular_velocity.y);
+        crc = hash_float_le (crc, rb -> angular_velocity.z);
         crc = hash_float_le (crc, rb -> orientation.w);
         crc = hash_float_le (crc, rb -> orientation.x);
         crc = hash_float_le (crc, rb -> orientation.y);

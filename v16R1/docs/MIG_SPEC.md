@@ -75,8 +75,9 @@ part <index> type sphere|cube|cylinder
    indices are `mig_spec_bad_part_index`; a file that means `0,2`
    must say `0,1,2` (the reader does not renumber).
 6. Exactly one or more parts; at least one part is required
-   (`mig_spec_no_parts`) and the hard ceiling is
-   `composite.max_parts` (the P2 cap, 16). Over the cap is
+   (`mig_spec_no_parts`) and the ceiling is the caller's
+   `composite.max_parts` (shipped default 16, hard structural ceiling
+   64; the parser itself rejects more than 64). Over the cap is
    `mig_spec_part_cap` — the spec is a DEFINITION; the counted-clamp
    pool behaviour (keep first max_parts) is a runtime property of the
    pool, not of a file, so a file over the cap is rejected, not
@@ -219,14 +220,18 @@ the `mig_compose_*` codes at commit time.
 
 Joints between objects; per-part `no_collide` (it stays body-level,
 plan 2.7); velocity/sleep/static/kinematic authoring (WP3 scene
-persistence owns dynamic state; the spec owns SHAPE); convex hulls and
-mesh import (charter §8, next train); principal-axis display (plan
-4.4's named TODO); units other than metres/kilograms/seconds; multiple
-objects per file (one file, one object — share by copying files, not by
-growing a container format).
+persistence owns dynamic state; the spec owns SHAPE); arbitrary convex hull
+mesh import (next geometry train). Scene v203 persists the five shipped
+catalog hull kinds and rebuilds geometry on load; MIG-spec composite parts
+remain sphere/cube/cylinder + void records; older formats still refuse type 5.
+Principal-axis display is not v16S scope; units other than
+metres/kilograms/seconds are not accepted; multiple objects per file are not
+supported (one file, one object — share by copying files, not by growing a
+container format).
 
 > **Amendment note:** WP7 7.0d added a dated v2 grammar extension for void
-> records (see §8). This does not change v1 parsing behavior for v1 files.
+> records (§8); WP8 added a dated v2 extension for per-part `name` (§9).
+> Neither changes v1 parsing behavior for v1 files.
 
 ## 8. v2 amendment (2026-11-19, WP7 7.0d) — void records
 
@@ -242,5 +247,33 @@ Additive extension to v1 (v1 files remain valid and parse identically):
 - Scene persistence for void-bearing composites uses scene v202 per-part
   `is_void` (see MIG_BUILD_PLAN §9, 7.0d).
 
-Not in this amendment: per-part color/name/group persistence in spec grammar;
-those remain model-level CAD fields pending an explicit format decision.
+Group membership is deliberately NOT persisted: groups are ephemeral editor
+selection state, not object geometry. The same applies to the Phase 1 editor
+state — the explicit multi-selection mask, per-part `visible`/`locked` flags,
+`ortho_mode` and `view_preset`. None of those fields have a grammar token, so
+`cad_design_to_spec` never emits them and a loaded design starts with every
+part visible, unlocked and unselected. They live only in the per-design
+snapshot/undo state; no new spec amendment is needed for them.
+
+Phase 3's subtract tools and derived analysis readouts add no grammar either.
+A box/sphere subtraction rewrites the target cube into ordinary cube part
+records using the existing `dims`, `pose` and `mass|density` tokens; the tool
+parameters (target index, void centre, half-extents/radius) and the bounds/
+mass/volume/gap/distance report are transient input and display state. They
+are never emitted and never parsed, so a Phase 3 file is an ordinary v1/v2
+spec file.
+
+## 9. v2 amendment (2026-11-28, WP8) — per-part `name`
+
+Additive extension to v1 and to the 2026-11-19 void amendment; files without
+`name` lines parse exactly as before.
+
+- Part-scoped statement: `name <token>` (exactly two tokens).
+- `<token>` follows the object-name rule: 1..63 bytes of `[A-Za-z0-9_-]`.
+  Anything else is `mig_spec_bad_part_name`. A second `name` line in the
+  same part scope is `mig_spec_dup_kw`.
+- `cad_design_to_spec` writes `name` only for parts whose CAD part_name is
+  non-empty; `cad_design_from_spec` restores it. Per-part `colour` (v1 field)
+  is likewise emitted/restored for CAD designs, so part properties survive
+  save/load instead of being editor-only.
+- Normalized emit places `name` after `mass|density` and before `colour`.

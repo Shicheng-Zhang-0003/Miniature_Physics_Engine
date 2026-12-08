@@ -8,7 +8,7 @@
 ## 1. Profiles
 
 ```bash
-python3 tools/test_runner.py --profile quick   # runner contracts + canonical C suite (81 cases)
+python3 tools/test_runner.py --profile quick   # runner contracts + canonical C suite (120 cases)
 python3 tools/test_runner.py --profile physics # quick + isolated legacy + paranoia
 python3 tools/test_runner.py --profile full    # physics + ASan/UBSan + MFS + TUI snapshots + engine build
 python3 tools/test_runner.py --list            # discover registered test cases
@@ -32,7 +32,7 @@ explicit, documented coverage removal.
 
 ---
 
-## 2. Canonical C Suite (81 cases, 79 blocking + 2 diag-informational)
+## 2. Canonical C Suite (120 cases, 118 blocking + 2 diag-informational)
 
 One binary `test_mpe_suite` (`make build_suite`), exact-name dispatch, one
 registry, no substring fan-out. Every test runs under a saved/restored
@@ -159,11 +159,12 @@ then `python3 temp/ext_oracle_check.py`.
 
 ## 7. MFS Robotics Suite (`ecosystem/mfs/`)
 
-`build_tests.sh` — unified `mfs_suite --all` (37 gated) plus build gates
-and ungated diagnostics; CWD-independent. **Status 2026-10-14: 29/30 green**
-— only `tank` is red (pre-existing baseline, moved with cause by the
-observer Q-filter, untouched by the handling work). `odometry_yaw` went
-red→green on the Q-filter.
+`build_tests.sh` — unified `mfs_suite --all` (38 gated) plus build gates
+and ungated diagnostics; CWD-independent. **Status 2026-11-29: 38/38 green**
+— the historical `tank` baseline is intact because relative-motion rolling
+resistance is opt-in (`world->rolling_relative_policy`, default off), and the
+MFS observer gain now scales with true substep `dt`. `odometry_yaw` remains
+green on the Q-filter.
 
 The script runs with errexit scoped off around the suite so a failure still
 produces its full summary (`FTC RESULT: gated pass=.. fail=..`).

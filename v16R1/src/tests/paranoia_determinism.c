@@ -128,10 +128,35 @@ cleanup:
     for (int wi = 0; wi < 4; wi++) physics_world_cleanup (worlds[wi]);
     return ok;
 }
+/* 12 disjoint islands (> the 8-worker cap): exercises work-queue tail
+ * claims and chunk boundaries. The hash is printed so a CI step can compare
+ * it across fresh processes at MPE_THREADS=1/2/4/8. */
+static uint32_t island_scene_hash (void) {
+    physics_world world;
+    physics_world_init (&world);
+    constraint_pool_init (&world);
+    g_cfg.world.gravity = 0.0f;
+    g_cfg.world.drag = 1.0f;
+    for (int i = 0; i < 12; i++) {
+        vector3 p = {(float) (i * 10), 1.0f, 0.0f};
+        int b = physics_world_add_sphere (&world, 0.5f, 1.0f, p);
+        if (b >= 0) {
+            world.bodies [b].velocity = (vector3) {0.25f * (float) (i + 1), -0.1f * (float) i, 0.05f};
+            world.bodies [b].angular_velocity = (vector3) {0.1f, (float) i, -0.2f};
+        }
+    }
+    const float dt = 1.0f / 60.0f;
+    for (int t = 0; t < 240; t++) { physics_world_step (&world, dt); }
+    uint32_t h = physics_world_hash_state (&world);
+    physics_world_cleanup (&world);
+    return h;
+}
 int main (void) {
     mpe_config_init ();
     int fail = 0;
-    if (setenv ("MPE_THREADS", "4", 1) != 0) {
+    /* Headless CI sets the ambient count; the legacy in-process default
+     * remains four workers when no external policy is supplied. */
+    if (!getenv ("MPE_THREADS") && setenv ("MPE_THREADS", "4", 1) != 0) {
         printf ("[FAIL] could not select four pool workers\n");
         return 1;
     }
@@ -299,6 +324,19 @@ int main (void) {
     } else {
         printf ("[FAIL] concurrent worlds corrupted or diverged from serial stepping\n");
         fail = 1;
+    }
+    /* Test 6: more disjoint islands than pool workers. Two worlds in this
+     * process must match; the printed hash is the cross-process oracle. */
+    {
+        uint32_t h1 = island_scene_hash ();
+        uint32_t h2 = island_scene_hash ();
+        printf ("[INFO] island_scene_hash=%08x islands=12\n", h1);
+        if (h1 != h2) {
+            printf ("[FAIL] >8-island scene diverged within process\n");
+            fail = 1;
+        } else {
+            printf ("[PASS] >8-island scene bitwise identical within process\n");
+        }
     }
     return fail;
 }

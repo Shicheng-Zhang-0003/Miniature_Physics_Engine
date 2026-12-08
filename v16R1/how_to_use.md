@@ -107,8 +107,8 @@ names the fix path (Spawner Menu > 5: Hull Settings > 4). The same rule
 applies to the TUI's `touch` verb (it refuses loudly instead of placing a
 no-contact ghost; only the C API `physics_world_add_hull` accepts flag-0
 placement — the body simulates but makes no contacts). Hull bodies also
-simulate and render, but scene save refuses them (`Error SVF06` — hull
-persistence is not implemented; save the rest of the scene without hulls).
+simulate, render, and persist in scene v203 (catalog kind + `(s,h)` stamps;
+older scene files still refuse type 5 with `Error SVF06`).
 
 ---
 
@@ -290,7 +290,7 @@ round-trips `status/engine.cfg`.
 
 ## Configuration System (Key 6)
 
-Press `6` to open the **Configuration Menu**. The full registry is **86
+Press `6` to open the **Configuration Menu**. The full registry is **92
 tunables in 15 categories**; the menu's two pages expose the **13**
 GUI-reachable categories (both pages' digit keys are routed, `6` closes):
 `composite` and `mfs` are registry-only here — TUI `export` or
@@ -350,7 +350,8 @@ In the debug terminal:
 
 ### F11 Config Torture Test
 
-Press `F11` to randomise all 86 tunables to extreme bounded values and run
+Press `F11` to randomise the 87 fixed-seed tunables to extreme bounded values
+(the five opt-in keys are skipped without consuming RNG draws) and run
 a 60-second long-run validation. This stress-tests the engine under
 adversarial parameter combinations (each press uses the next seed, printed
 for bisection). F11 is a **robustness verdict only**: PASS means the run
@@ -631,7 +632,7 @@ Press `9` to open the scene menu:
   3 → Exit engine
 ```
 
-Scenes are saved to `status/scene.dat` (v201: LE fields, stable IDs, CRC32 footer, atomic tmp→rename). Saving overwrites any existing file. Loading clears the current scene and replaces it entirely. Bodies (sphere/cube/cylinder incl. position, velocity, orientation, colour, mass, friction, restitution, static/kinematic/sleep/nice_value/stable ID+generation) plus spring joints and revolute/fixed/distance/prismatic/rope joints (anchors, axes, motors, limits) are saved and restored. Composite and hull bodies split: composites persist in scene v201 as a dedicated part-slice section (MIG WP3), while hull bodies are refused outright by scene save (`Error SVF06` — hull persistence is not implemented; WP2.6 hulls simulate + render but stay out of scene files). Files v130/v140/v150/v151/v152/v153/v200 load via the legacy/sectioned readers (IDs remapped, cylinders become spheres pre-R3-04).
+Scenes are saved to `status/scene.dat` (v203: LE fields, stable IDs, CRC32 footer, atomic tmp→rename). Saving overwrites any existing file. Loading clears the current scene and replaces it entirely. Bodies (sphere/cube/cylinder incl. position, velocity, orientation, colour, mass, friction, restitution, static/kinematic/sleep/nice_value/stable ID+generation) plus spring joints and revolute/fixed/distance/prismatic/rope joints (anchors, axes, motors, limits) are saved and restored. Composites persist in a dedicated part-slice section (MIG WP3); hulls persist in the v203 hull section as catalog kind + `(s,h)` stamps and are rebuilt on load (v202 and older still refuse type 5 with `Error SVF06`). Files v130/v140/v150/v151/v152/v153/v200/v201/v202 load via the legacy/sectioned readers (IDs remapped, cylinders become spheres pre-R3-04).
 
 **Joint truth:** the solver supports spring, revolute, fixed, prismatic, distance, and rope constraints (see them live in `mpe-tui --scene demo`). The in-engine menus create spring joints; scene v200 persists springs + revolute/fixed/distance/prismatic/rope. Fixed/distance/prismatic/rope currently have no in-engine creation UI — solver + persistence + TUI-demo only.
 
@@ -690,7 +691,7 @@ vibration — because staged bodies are static and bonds carry `k = 0`. See
 pointer warping); the mouse locks via cursor capture and works under both
 Wayland and X11 sessions.
 
-**Scene format:** v201 saves bodies (stable IDs, sleep, damping) plus spring and revolute/fixed/distance/prismatic/rope joints and composite part-slice section; v202 adds per-part `is_void` for void-bearing composites. CRC32 footer and atomic write. Fixed/distance/prismatic/rope have no in-engine creation UI yet (solver + persistence + TUI only). Hull bodies are refused by scene save (SVF06). Legacy v130/v140/v150/v151/v152/v153/v200 load via legacy/sectioned readers. Truth labels: `world.drag` is linear-viscous (not quadratic aero); `nice_value`/`angular_damping_scale` are NON-PHYSICAL settle tools (0/1.0 = truth); `sleep.enable=0` runs sleepless truth validation; boundary walls are a plastic safety net, not material contact.
+**Scene format:** v201 saves bodies (stable IDs, sleep, damping) plus spring and revolute/fixed/distance/prismatic/rope joints and composite part-slice section; v202 adds per-part `is_void` for void-bearing composites; v203 adds a hull section that persists catalog kind plus `(s,h)` stamps and rebuilds geometry on load (v202-and-older files containing type 5 still fail closed with `SVF06`). CRC32 footer and atomic write. Fixed/distance/prismatic/rope have no in-engine creation UI yet (solver + persistence + TUI only). Legacy v130/v140/v150/v151/v152/v153/v200 load via legacy/sectioned readers. Truth labels: `world.drag` is linear-viscous (not quadratic aero); `nice_value`/`angular_damping_scale` are NON-PHYSICAL settle tools (0/1.0 = truth); `sleep.enable=0` runs sleepless truth validation; boundary walls are a plastic safety net, not material contact.
 
 **CAD/WP8:** CAD editor model has WP8 model verbs, but GUI/TUI wiring for
 groups/mirror/align/distribute/clipboard/properties/measurement is incomplete
@@ -704,7 +705,7 @@ The engine supports primitive, composite, and custom object types:
 - **Sphere** — spawned via `touch new.sph`, spawner menu, or `Enter`
 - **Cube** — spawned via `touch new.cube`, spawner menu, or `Enter`
 - **Cylinder** — spawned via `touch new.cyl`, spawner menu, or `Enter`; axle along local X, correct `I = ½·m·r²` inertia, exact flat-cap contacts, dedicated instanced mesh
-- **Composite (MIG)** — multi-part rigid bodies built via `physics_world_add_composite` / CAD build seam; parts/hulls/voids follow MIG rules. Scene v201/v202 persistence covers supported composite records; hull bodies remain scene-save refused (SVF06).
+- **Composite (MIG)** — multi-part rigid bodies built via `physics_world_add_composite` / CAD build seam; parts/hulls/voids follow MIG rules. Scene v201/v202 persistence covers supported composite records; v203 additionally persists catalog hull bodies as kind plus `(s,h)` stamps (geometry is rebuilt on load).
 - **Custom** (`object_custom`, id ≥ 100) — foreign shapes via hot-plugged pair handlers. Example: capsule (`ecosystem/capsule/mpe_capsule.c`): segment + radius with bounding invariant `radius = √(h²+rc²)` (engine owns `radius` for broadphase; `sanitize` preserves it). Custom bodies render as cubes.
 
 ---

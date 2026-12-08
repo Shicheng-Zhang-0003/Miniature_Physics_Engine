@@ -1,37 +1,38 @@
 /* MIG WP4 4.6: miniature CAD editor — the DESIGN MODEL, standalone.
  *
- * "Standalone" is a hard property of this brick: this TU compiles into
- * the engine and suite builds but NOTHING in the shipped GUI or input
- * dispatch calls it (zero behavior change, verified by the full battery
- * being green). The terminal-style shell and its 1-key-terminal-style
- * screen are the NEXT brick; this file is the headless truth they will
- * both drive, exactly like WP4's headless-before-GTK discipline.
+ * "Standalone" means this TU has no GTK/world/config dependencies and is
+ * fully headless-testable. It is NOT unused: the CAD window owns one
+ * cad_design (cad_window_design()) and the 7/8/9 menus drive it through
+ * cad/cad_menu_logic.c, with ui_input/cad_menus.c as thin GDK glue. This
+ * file stays the model truth; the window and menu never own a second
+ * design, clipboard or undo stack.
  *
  * A cad_design is one composite BODY under construction in the ASSEMBLY
  * frame: an ordered list of primitive parts (mig_part — the exact WP0
  * record the engine's composite path consumes) whose poses may place
  * them anywhere, INCLUDING with deliberate gaps between parts — the
  * "spaces" the weld-flow composites cannot express. One design = one
- * object, matching the frozen spec grammar: one file, one object.
+ * object, matching the spec grammar: one file, one object.
  *
- * The module owns nothing but its caller-owned design struct: no
+ * The module owns no mutable global state: undo/redo, clipboard and the
+ * group-id pool all live inside the caller-owned design struct. No
  * malloc, no engine calls, no world writes, no config reads (defaults
  * live in this header, not in g_cfg — the model stays decoupled).
  *
- * Persistence IS the frozen spec grammar (core/mig_spec.h): save emits
- * the canonical normalized text, load re-parses it — a saved design is
- * a legal spec file and any legal spec file is loadable, so CAD designs
- * stay compatible with the terminal `mig` store, microvim, and the 4.4
- * GTK panel forever. The frozen MIG_SPEC.md v1 rules govern: sphere/
- * cube/cylinder only, per-type dims subsets, assembly frame, mass XOR
- * density.
+ * Persistence IS the spec grammar (core/mig_spec.h, docs/MIG_SPEC.md):
+ * save emits canonical normalized text, load re-parses it — a saved
+ * design is a legal spec file and any legal spec file is loadable, so
+ * CAD designs stay compatible with the terminal `mig` store, microvim,
+ * and the 4.4 GTK panel. v1 governs sphere/cube/cylinder, per-type dims
+ * subsets, assembly frame, mass XOR density and per-part colour; the
+ * dated v2 amendment adds `name <token>`. Group ids are deliberately
+ * editor-only and are not persisted.
  *
  * The build seam: cad_build() runs mig_make_bridge over the design
  * (compose truth + COM-rebased part copy) and hands the bridge to the
- * caller — the LATER hookup calls physics_world_add_composite(world,
- * bridge-parts, count) with exactly what this returns. This TU never
- * includes physics_world.h: the editor model cannot mutate a world BY
- * DESIGN, which is what makes it gateable headless and safe to grow.
+ * caller, which may pass it to physics_world_add_composite(). This TU
+ * never includes physics_world.h: the editor model cannot mutate a
+ * world BY DESIGN, which is what makes it gateable headless.
  *
  * Determinism: dims/positions are float (the mig_part boundary);
  * rotations compose quaternions via vector4_multiplication (mul/add
@@ -47,14 +48,27 @@
  *   - Selection groups: each part carries a group_id; parts sharing a
  *     group id are operated on together by group-aware verbs (move,
  *     set_position, rotate_degrees, set_mass, set_dims_*, mirror,
- *     etc.). Groups are created by cad_group() and destroyed by
- *     cad_ungroup().
- *   - Mirror: mirror parts across XY/YZ/XZ planes through the origin.
- *   - Alignment: align selected parts along an axis (min/center/max),
- *     distribute evenly between min and max.
+ *     etc.). Groups are created by cad_group(), extended by
+ *     cad_group_join() and destroyed by cad_ungroup(); ids are ephemeral.
+ *   - Mirror: mirror parts across YZ/XZ/XY planes through the origin,
+ *     reflecting BOTH assembly pose and orientation (R' = M R M).
+ *   - Alignment: align selected parts along an axis by real oriented
+ *     AABB faces (min/center/max), distribute with equal face gaps.
  *   - Copy/paste: clipboard holds a part list; paste appends copies.
  *   - Part properties: per-part color (vector3), per-part name tag.
  *   - Measurement: distance between two parts' centers.
+ *
+ * Phase 1 additions (editor-only state, no grammar change):
+ *   - Explicit multi-selection mask with filters; it overrides the older
+ *     active+group rule for every mutating verb.
+ *   - Per-part visibility/lock flags plus axis-aligned and standard-view
+ *     modes; all snapshot-tracked, never persisted.
+ *   - Uniform scale, pivot-aware rotate, oriented bounds, signed mass and
+ *     volume, and signed face-gap measurement.
+ *
+ * Phase 3 adds parameterized subtract tools and a deterministic analysis
+ * report in `cad_menu_logic`, not here: they consume these same verbs and
+ * introduce no new design state or persisted field.
  */
 
 #ifndef cad_editor_h
@@ -70,10 +84,11 @@
  * can refuse oversized designs at load time, not at build time. */
 #define CAD_MAX_PARTS MIG_SPEC_MAX_PARTS
 
-/* Undo/redo depth. One snapshot per mutating verb; the stack is
- * caller-owned (static storage in cad_editor.c), so the design struct
- * itself stays small. */
+/* Undo/redo depth. One snapshot per mutating verb. The stacks live IN
+ * the design (below) — never in module statics: a load/staging design
+ * must not wipe the undo history of the design the user is editing. */
 #define CAD_UNDO_DEPTH 16
+#define CAD_GROUP_MAX 32
 
 /* Typed adds (sphere/cube/cylinder) author parts at water density;
  * cad_set_mass rewrites either mode. The model never reads g_cfg. */
@@ -107,42 +122,113 @@ typedef enum {
                              * (the void ate all the material) */
     cad_not_pd = 16,        /* compose inertia not positive-definite
                              * (mis-placed / oversized void) */
-    cad_void_grammar = 17, /* to_spec: the frozen v1 grammar cannot
-                             * express void records — design refused */
+    cad_void_grammar = 17, /* reserved: voids persist via the dated v2
+                             * spec amendment, never refused here */
     /* WP8 appends (append-only): */
     cad_undo_empty = 18,    /* undo stack empty — nothing to undo */
     cad_redo_empty = 19,    /* redo stack empty — nothing to redo */
     cad_clipboard_empty = 20, /* clipboard empty — nothing to paste */
     cad_group_empty = 21,   /* selected part's group has no members */
     cad_group_full = 22,    /* too many distinct groups (cap 32) */
+    cad_bad_colour = 23,    /* RGB outside [0,1] — the spec grammar range */
+    cad_locked = 24,        /* edit refused: part (or group member) locked */
 } cad_err;
 
-/* The design record. Parts keep ASSEMBLY-frame poses — the frame the
- * spec file stores and the compose math consumes; the COM re-anchor is
- * the build seam's job (mig_make_bridge inside cad_build), never the
- * editor's. `selected` is shell state (index or -1) carried with the
- * design so a screen can round-trip it through save/load-free paths. */
+/* Selection filters used by cad_select_filter. They describe the CURRENT
+ * design, never a hidden second model; applying a filter replaces the
+ * selection mask but does NOT consume an undo slot. */
+typedef enum {
+    CAD_SEL_FILTER_ALL = 0,      /* every part */
+    CAD_SEL_FILTER_VISIBLE,      /* visible parts only */
+    CAD_SEL_FILTER_UNLOCKED,     /* unlocked parts only */
+    CAD_SEL_FILTER_GROUP,        /* the active part's group members */
+    CAD_SEL_FILTER_MATERIAL,     /* non-void parts */
+    CAD_SEL_FILTER_VOID,         /* void parts */
+    CAD_SEL_FILTER_SPHERE,       /* sphere + void_sphere */
+    CAD_SEL_FILTER_CUBE,         /* cube + void_cube */
+    CAD_SEL_FILTER_CYLINDER      /* cylinder + void_cylinder */
+} cad_selection_filter;
+
+/* Standard view presets are editor-only state (never persisted). They
+ * travel with the design so a window reopening a design can restore the
+ * last view without smuggling a second model into the UI layer. */
+typedef enum {
+    CAD_VIEW_ISO = 0,
+    CAD_VIEW_FRONT,
+    CAD_VIEW_BACK,
+    CAD_VIEW_LEFT,
+    CAD_VIEW_RIGHT,
+    CAD_VIEW_TOP,
+    CAD_VIEW_BOTTOM,
+    CAD_VIEW_COUNT
+} cad_view_preset;
+
+/* The authored state of a design. Parts keep ASSEMBLY-frame poses — the
+ * frame the spec file stores and the compose math consumes; the COM
+ * re-anchor is the build seam's job (mig_make_bridge inside cad_build),
+ * never the editor's. `selected` is shell state (index or -1) carried
+ * with the design so a screen can round-trip it through save/load-free
+ * paths. One macro defines the layout twice: once for the snapshot
+ * type, once as the leading fields of cad_design. The static assert
+ * below pins the prefix contract that the snapshot memcpy relies on. */
+/* One macro defines the layout twice (snapshot prefix and design). The
+ * editor-only fields below (selection, visible/locked, ortho/view mode)
+ * are never persisted, but DO ride in snapshots so undo restores what
+ * the editor showed at the time of the edit. */
+#define CAD_DESIGN_STATE_FIELDS \
+    mig_part parts [CAD_MAX_PARTS]; \
+    int count; \
+    int max_parts; \
+    char name [MIG_SPEC_NAME_LEN]; \
+    int selected; \
+    float snap_step; \
+    float rot_snap_deg; \
+    int group_id [CAD_MAX_PARTS]; \
+    vector3 part_color [CAD_MAX_PARTS]; \
+    mig_part_surface part_surface [CAD_MAX_PARTS]; \
+    char part_name [CAD_MAX_PARTS][MIG_SPEC_NAME_LEN]; \
+    unsigned char selection [CAD_MAX_PARTS]; \
+    unsigned char part_visible [CAD_MAX_PARTS]; \
+    unsigned char part_locked [CAD_MAX_PARTS]; \
+    int ortho_mode; \
+    int view_preset; \
+    int group_next_id; \
+    unsigned char group_in_use [CAD_GROUP_MAX]
+
 typedef struct {
-    mig_part parts [CAD_MAX_PARTS];
-    int count;
-    int max_parts;   /* set at init; add/array refuse past it */
+    CAD_DESIGN_STATE_FIELDS;
+} cad_design_state;
+
+/* Clipboard entry. It carries the FULL part identity, not just geometry:
+ * group membership, colour and name are part of the copied object and
+ * must survive paste (with group ids remapped to fresh local ids). */
+typedef struct {
+    mig_part part;
+    int group_id;
+    vector3 color;
+    mig_part_surface surface;
     char name [MIG_SPEC_NAME_LEN];
-    int selected;    /* -1 = nothing selected */
-    float snap_step; /* metres; 0 = position snapping off */
-    float rot_snap_deg; /* degrees; 0 = free rotation */
-    /* WP8: per-part group id (-1 = ungrouped). Parts sharing a group id
-     * are operated on together by group-aware verbs (move,
-     * set_position, rotate_degrees, set_mass, set_dims_*, mirror,
-     * etc.). Groups are created by cad_group() and destroyed by
-     * cad_ungroup(). */
-    int group_id [CAD_MAX_PARTS];
-    /* WP8: per-part color (authoring only; the engine stamps body-level
-     * materials at build). Default is (0.5, 0.5, 0.5) gray. */
-    vector3 part_color [CAD_MAX_PARTS];
-    /* WP8: per-part name tag (empty string = unnamed). Used for
-     * identification in the plan view and status line. */
-    char part_name [CAD_MAX_PARTS][MIG_SPEC_NAME_LEN];
+    unsigned char visible;
+    unsigned char locked;
+} cad_clip_entry;
+
+typedef struct {
+    CAD_DESIGN_STATE_FIELDS;
+
+    /* Per-design transient state — all initialized/reset by
+     * cad_design_init, all restored by the same snapshot mechanism. */
+    cad_design_state undo_stack [CAD_UNDO_DEPTH];
+    int undo_top;               /* -1 = empty */
+    cad_design_state redo_stack [CAD_UNDO_DEPTH];
+    int redo_top;
+    cad_design_state legacy_undo_snap; /* WP7 one-shot subtract undo */
+    int legacy_undo_available;
+    cad_clip_entry clipboard [CAD_MAX_PARTS];
+    int clipboard_count;
 } cad_design;
+
+_Static_assert (sizeof (cad_design_state) == offsetof (cad_design, undo_stack),
+                "cad_design_state must be the exact leading prefix of cad_design");
 
 /* ---- lifecycle ---- */
 
@@ -259,22 +345,31 @@ int cad_redo_multi (cad_design *design);
 
 /* ---- WP8: selection groups -----------------------------------------
  * Group operations let the shell act on multiple parts at once.
- * cad_group assigns the selected part (via design->selected — only one
- * selection at a time in the model; group membership is per-part) to a
- * new group id and returns that id. cad_ungroup clears the group id
- * from the selected part's group members. cad_group_members returns the
- * count of parts sharing the same group as part `index`.
- * Group id 0 is reserved (ungrouped = -1). Group ids are recycled. */
+ * cad_group_create assigns the selected part (via design->selected —
+ * only one selection at a time in the model; membership is per-part) to
+ * a (possibly recycled) group id and returns cad_ok with the id in
+ * `gid_out`; errors are cad_err codes, never a fake id. cad_group is the
+ * older convenience wrapper: it returns the gid on success and a
+ * NEGATED cad_err on failure, so gid > 0 really means a live group.
+ * cad_group_join adds an arbitrary part to an existing group — the
+ * authoring path for multi-member groups. cad_ungroup clears the group
+ * id from all members. cad_group_members returns the count of parts
+ * sharing part `index`'s group. Group id 0 is reserved (ungrouped = -1);
+ * ids are recycled per design and are never persisted. */
+int cad_group_create (cad_design *design, int *gid_out);
 int cad_group (cad_design *design);
+int cad_group_join (cad_design *design, int index, int gid);
 int cad_ungroup (cad_design *design);
 int cad_group_members (const cad_design *design, int index);
 
 /* ---- WP8: mirror ---------------------------------------------------
  * Mirror selected parts across a cardinal plane through the origin:
  * plane 0 = YZ (negate X), plane 1 = XZ (negate Y), plane 2 = XY
- * (negate Z). Applies to the selected part and all its group members.
- * Returns cad_ok if at least one part was mirrored, cad_bad_arg for
- * invalid plane, cad_bad_index if nothing selected. */
+ * (negate Z). Both the assembly pose and the orientation are mirrored
+ * (R' = M R M), so a rotated part keeps its handedness. Applies to the
+ * selected part and all its group members. Returns cad_ok if at least
+ * one part was mirrored, cad_bad_arg for invalid plane, cad_bad_index
+ * if nothing selected. */
 int cad_mirror (cad_design *design, int plane);
 
 /* ---- WP8: alignment ------------------------------------------------
@@ -282,26 +377,29 @@ int cad_mirror (cad_design *design, int plane);
  *   0 = min (all parts' min face aligns to the global min)
  *   1 = center (all parts' center aligns to the mean center)
  *   2 = max (all parts' max face aligns to the global max)
- * Distribute spaces parts evenly between the global min and max
- * along axis. Both operate on the selected part and its group
- * members. Returns cad_ok on success. */
+ * Face extents are the oriented primitive's AABB half-widths, so rotated
+ * parts align by visible faces. Distribute sorts the members and makes
+ * the gap between adjacent FACES equal while preserving the group's
+ * outer min/max. Both operate on the selected part and its group
+ * members, take one undo step, and are no-ops for a single member. */
 int cad_align (cad_design *design, int axis, int mode);
 int cad_distribute (cad_design *design, int axis);
 
 /* ---- WP8: copy/paste -----------------------------------------------
- * cad_copy copies the selected part (and its group members) into the
- * module's clipboard. cad_paste appends clipboard contents to the
- * design, offset by `offset` (snapped). The clipboard persists across
- * calls until overwritten by a new copy. */
+ * cad_copy copies the selected part (and its group members) into THIS
+ * DESIGN'S clipboard (no module global). cad_paste appends clipboard
+ * contents to the design, offset by `offset` (snapped), remapping group
+ * ids. The clipboard persists across calls until overwritten by a new
+ * copy; unlike the authored design it is NOT undone by cad_undo_multi. */
 int cad_copy (cad_design *design);
 int cad_paste (cad_design *design, vector3 offset);
 
 /* ---- WP8: part properties ------------------------------------------
- * Per-part color (authoring only; not persisted to spec grammar —
- * engine stamps body-level materials at build). Default is (0.5,0.5,0.5).
- * Per-part name tag (empty = unnamed). Both persist through the spec
- * grammar as part-level fields (color as `color r g b`, name as
- * `name <text>` — v2 grammar extension). */
+ * Per-part color: authored CAD state, persisted through the grammar's v1
+ * `colour r g b` part field (see docs/MIG_SPEC.md §7). Default gray.
+ * Per-part name tag (empty string clears it): persisted through the dated
+ * 2026-11-28 v2 `name <token>` part field (MIG_SPEC.md §9). Group ids are
+ * NOT persisted — they are ephemeral editor selection state. */
 int cad_set_part_color (cad_design *design, int index, vector3 color);
 int cad_get_part_color (const cad_design *design, int index, vector3 *color);
 int cad_set_part_name (cad_design *design, int index, const char *name);
@@ -325,10 +423,75 @@ int cad_set_rot_snap (cad_design *design, float rot_snap_deg);
 /* Shell state: index in [0, count) or -1 to deselect. */
 int cad_select (cad_design *design, int index);
 
+/* ---- Phase 1: explicit multi-selection ------------------------------
+ * `selected` is the single ACTIVE part (the menu cursor). The separate
+ * `selection[]` mask is the explicit multi-selection. A mutating verb's
+ * EFFECTIVE target set is: the mask when it is non-empty, otherwise the
+ * active part plus its group members. That keeps every WP8 group gate
+ * valid while adding real multi-select: select several parts, then move,
+ * rotate, scale, colour, align or delete them in ONE edit/undo step.
+ * Selection changes are shell state and never consume an undo slot; the
+ * mask still rides in snapshots so undoing an edit restores what was
+ * selected when the edit happened. */
+int cad_select_add (cad_design *design, int index);
+int cad_select_remove (cad_design *design, int index);
+int cad_select_toggle (cad_design *design, int index);
+int cad_select_clear (cad_design *design);
+int cad_select_filter (cad_design *design, cad_selection_filter filter);
+int cad_selection_count (const cad_design *design);
+int cad_selection_contains (const cad_design *design, int index);
+int cad_selection_first (const cad_design *design); /* -1 when empty */
+
+/* ---- Phase 1: editor-only part flags --------------------------------
+ * Visibility and lock are NOT spec fields: they are per-part editor
+ * state, carried in snapshots, and reset to visible/unlocked on load.
+ * Locks refuse every verb that would edit the part (geometry, mass,
+ * dims, pose, colour, name, deletion); toggling the flag itself and
+ * grouping/reordering remain available so a locked part can be freed. */
+int cad_set_visible (cad_design *design, int index, int visible);
+int cad_get_visible (const cad_design *design, int index, int *out);
+int cad_set_locked (cad_design *design, int index, int locked);
+int cad_get_locked (const cad_design *design, int index, int *out);
+
+/* ---- Phase 1: placement / view modes --------------------------------
+ * `ortho_mode` (axis-aligned placement/transform) and `view_preset`
+ * (standard view) are editor modes, never persisted. Both are undoable
+ * mode changes, like snap/rot-snap, so an undo restores the mode in
+ * force when the edit happened. */
+int cad_set_ortho (cad_design *design, int ortho);
+int cad_get_ortho (const cad_design *design, int *out);
+int cad_set_view_preset (cad_design *design, int preset);
+int cad_get_view_preset (const cad_design *design, int *out);
+
+/* ---- Phase 1: richer transforms -------------------------------------
+ * Uniform scale about each part's own centre keeps every part in its
+ * primitive family (sphere radius, cube half-extensions, cylinder
+ * radius AND half-length all multiply by `factor`). Rotate-about is the
+ * pivot-aware twin of cad_rotate_degrees: positions rotate around an
+ * ASSEMBLY-frame pivot while orientations compose q_axis * q_part.
+ * Both are effective-target-set verbs and refuse a locked target. */
+int cad_scale (cad_design *design, int index, float factor);
+int cad_rotate_about (cad_design *design, int index, int axis,
+                      float degrees, vector3 pivot);
+
+/* ---- Phase 1: analysis verbs ----------------------------------------
+ * Bounds are the union of the target parts' ORIENTED primitive AABBs
+ * (exact half-widths from the rotation matrix, not the local dims).
+ * Mass uses mig_part_mass per part, so voids contribute their signed
+ * NEGATIVE mass; volume is the signed sum of the exact primitive
+ * volumes. Empty designs report zero. Gap is the signed face-to-face
+ * separation along an axis (negative means the AABBs overlap). */
+int cad_measure_bounds (const cad_design *design, vector3 *lo, vector3 *hi);
+int cad_measure_mass (const cad_design *design, double *out_mass);
+int cad_measure_volume (const cad_design *design, double *out_volume);
+int cad_measure_gap (const cad_design *design, int a, int b, int axis,
+                     float *out_gap);
+
 /* ---- persistence: the frozen spec grammar is the file format ---- */
 
 /* Design → mig_spec (name, `frame assembly`, per-part type/dims/pose/
- * mass; no material/colour — the engine stamps body defaults at build).
+ * mass|density, optional v1 material/colour, v2 name — all authored CAD
+ * properties; material lives in mig_part, colour in part_color).
  * Refuses an empty design (the grammar rejects zero-part files) and a
  * name outside the grammar. WP7 7.0d: void-bearing designs CAN be
  * persisted — the v2 spec grammar expresses void records and the scene
@@ -372,6 +535,13 @@ int cad_load (cad_design *design, const char *path, int max_parts, int *spec_err
  * not-positive-definite → cad_not_pd, explicit-on-void →
  * cad_bad_mass_mode. */
 int cad_build (const cad_design *design, mig_part *out_parts, mig_bridge *out);
+
+/* Copy the design's authored surfaces into engine-facing records:
+ * material from part_surface, colour from the parallel part_color array
+ * (stamped as authored). Spawn paths pass this array to
+ * physics_world_add_composite_surfaced so per-part colour and authored
+ * material reach the engine pool. `out` must hold design->count slots. */
+int cad_export_surfaces (const cad_design *design, mig_part_surface *out);
 
 /* ---- the ASCII workbench ---- */
 

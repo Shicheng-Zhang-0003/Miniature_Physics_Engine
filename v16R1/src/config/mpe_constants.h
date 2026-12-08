@@ -22,6 +22,12 @@
 #define mpe_max_joints 1024
 #define mpe_max_broadphase_pairs 65536
 #define a3_max_manifolds 8192
+/* MIG composite part policy (settled 2026-12-01): the shipped default is
+ * 16 (counting clamp above it), the hard structural ceiling is 64 and is
+ * opted into through composite.max_parts. The spec parser, CAD design and
+ * world pool all size their part arrays from the same ceiling. */
+#define mpe_composite_default_parts 16
+#define mpe_composite_max_parts 64
 /* ------------------------------------------------------------------
  * BROADPHASE — spatial hash grid structure
  * ------------------------------------------------------------------ */
