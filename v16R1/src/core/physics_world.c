@@ -2112,13 +2112,22 @@ const char *mpe_object_type_code (const rigidbody *rigid_body) {
         default:               return "???";
     }
 }
-int physics_world_add_hull (physics_world *world, mpe_hull_shape_kind kind,
-                            double s, double h, float mass, vector3 position) {
-    if ((!world) || (!world -> bodies)) { return -1; }
-    /* Build the canonical mesh in scratch: the largest catalog mesh is
-     * the 2.6.3 ellipsoid (86 verts / 168 faces); every scratch buffer
-     * in this file sizes to MIG_HULL_MAX_VERTS so a bigger catalog
-     * shape can never overflow one silently. */
+typedef struct {
+    mig_hull_point local [MIG_HULL_MAX_VERTS];
+    int count;
+    const int *faces;
+    int nf;
+    double diag [3];
+    double unit_mass;
+    double bound;
+} mpe_hull_catalog_build_t;
+/* Build one catalog mesh at (s,h): validate, unit-density props via
+ * mig_hull_mesh_props, off-diagonal refusal, COM-rebase, bound check.
+ * Shared by physics_world_add_hull and physics_world_restamp_hull so
+ * spawn-time and restamp-time geometry can never drift apart. */
+static int mpe_hull_catalog_build (mpe_hull_shape_kind kind, double s, double h,
+                                   mpe_hull_catalog_build_t *out) {
+    if (!out) { return -1; }
     mig_hull_point v [MIG_HULL_MAX_VERTS];
     mig_hull_point_set set;
     if (mig_hull_point_set_init (&set, v, MIG_HULL_MAX_VERTS) != mig_hull_ok) { return -1; }
@@ -2150,9 +2159,6 @@ int physics_world_add_hull (physics_world *world, mpe_hull_shape_kind kind,
         nf = MIG_HULL_ICOSA_FACES;
         break;
     case mpe_hull_shape_ellipsoid:
-        /* 2.6.3: (s, h) are the equatorial and polar diameters — the
-         * spheroid a = b = s/2, c = h/2 through the tri-axial builder
-         * (a general (a, b, c) spawn API is a later brick). */
         if (!(s > 0.0) || !(h > 0.0)) { return -1; }
         if (mig_hull_build_ellipsoid (s / 2.0, s / 2.0, h / 2.0, &set) != mig_hull_ok) { return -1; }
         faces = mig_hull_ell_faces;
@@ -2162,50 +2168,55 @@ int physics_world_add_hull (physics_world *world, mpe_hull_shape_kind kind,
         return -1;
     }
     if (mig_hull_point_set_validate (&set) != mig_hull_ok) { return -1; }
-    /* Unit-density truth: V (= mass at density 1), COM, inertia about
-     * the COM through the same divergence-theorem path the 2.5.3 gate
-     * pins against closed forms. */
     mig_hull_mass unit;
     if (mig_hull_mesh_props (set.points, set.count, faces, nf, 1.0, &unit) != mig_hull_ok) { return -1; }
-    /* Engine policy windows, pre-validated so sanitize substitutes
-     * nothing: mass [1e-4, 1e6] (add_composite's windows). */
-    if (!(mass >= 1e-4f) || (mass > 1e6f)) { return -1; }
-    /* Inertia scales linearly with density: I_real = I_unit · mass / V_unit. */
-    const double iscale = (double) mass / unit.mass;
-    if (!isfinite (iscale) || !(iscale > 0.0)) { return -1; }
     const double max_diag = fmax (unit.inertia [0][0],
                                   fmax (unit.inertia [1][1], unit.inertia [2][2]));
-    /* The catalog shapes are diagonal in their canonical axes (2.6.1's
-     * gate pins the off-diagonals through mesh_props). A non-negligible
-     * off-diagonal here would mean a non-catalog mesh slipped in —
-     * refuse rather than silently drop angular coupling. */
     if (fabs (unit.inertia [0][1]) > 1e-9 * max_diag ||
         fabs (unit.inertia [0][2]) > 1e-9 * max_diag ||
         fabs (unit.inertia [1][2]) > 1e-9 * max_diag) { return -1; }
-    /* Rebase the vertices to the COM frame (engine invariant: position
-     * IS the COM) and measure the bounding circumradius. */
-    mig_hull_point local [MIG_HULL_MAX_VERTS];
     double bound2 = 0.0;
     for (int i = 0; i < set.count; i++) {
-        local [i].x = set.points [i].x - unit.com [0];
-        local [i].y = set.points [i].y - unit.com [1];
-        local [i].z = set.points [i].z - unit.com [2];
-        const double d2 = local [i].x * local [i].x + local [i].y * local [i].y +
-                          local [i].z * local [i].z;
+        out -> local [i].x = set.points [i].x - unit.com [0];
+        out -> local [i].y = set.points [i].y - unit.com [1];
+        out -> local [i].z = set.points [i].z - unit.com [2];
+        const double d2 = out -> local [i].x * out -> local [i].x + out -> local [i].y * out -> local [i].y +
+                          out -> local [i].z * out -> local [i].z;
         if (!isfinite (d2)) { return -1; }
         if (d2 > bound2) { bound2 = d2; }
     }
     const double bound = sqrt (bound2);
     if ((!isfinite (bound)) || (!(bound >= 0.01)) || (bound > 100.0)) { return -1; }
+    out -> count = set.count;
+    out -> faces = faces;
+    out -> nf = nf;
+    out -> diag [0] = unit.inertia [0][0];
+    out -> diag [1] = unit.inertia [1][1];
+    out -> diag [2] = unit.inertia [2][2];
+    out -> unit_mass = unit.mass;
+    out -> bound = bound;
+    return 0;
+}
+int physics_world_add_hull (physics_world *world, mpe_hull_shape_kind kind,
+                            double s, double h, float mass, vector3 position) {
+    if ((!world) || (!world -> bodies)) { return -1; }
+    mpe_hull_catalog_build_t build;
+    if (mpe_hull_catalog_build (kind, s, h, &build) != 0) { return -1; }
+    /* Engine policy windows, pre-validated so sanitize substitutes
+     * nothing: mass [1e-4, 1e6] (add_composite's windows). */
+    if (!(mass >= 1e-4f) || (mass > 1e6f)) { return -1; }
+    /* Inertia scales linearly with density: I_real = I_unit · mass / V_unit. */
+    const double iscale = (double) mass / build.unit_mass;
+    if (!isfinite (iscale) || !(iscale > 0.0)) { return -1; }
     /* Reserve before the pool appends so the only remaining failure is
      * the append itself; a failed append leaves body_count untouched. */
     if (world -> body_count >= world -> body_capacity && physics_world_grow_bodies (world) != 0) { return -1; }
-    const int vbase = physics_world_hull_verts_append (world, local, set.count);
+    const int vbase = physics_world_hull_verts_append (world, build.local, build.count);
     if (vbase < 0) { return -1; }
-    const int fbase = physics_world_hull_faces_append (world, faces, nf * 3);
-    if (fbase < 0) { physics_world_hull_verts_retreat (world, set.count); return -1; }
+    const int fbase = physics_world_hull_faces_append (world, build.faces, build.nf * 3);
+    if (fbase < 0) { physics_world_hull_verts_retreat (world, build.count); return -1; }
     rigidbody *rb = &world -> bodies [world -> body_count];
-    rigidbody_initialisation_sphere (rb, (float) bound, mass, position);
+    rigidbody_initialisation_sphere (rb, (float) build.bound, mass, position);
     /* Per-world material stamp (sphere defaults — a hull material
      * surface is a later brick, same as the composite body level). */
     const mpe_config_t *wcfg = mpe_world_cfg (world);
@@ -2213,26 +2224,26 @@ int physics_world_add_hull (physics_world *world, mpe_hull_shape_kind kind,
     rb -> friction_kinetic = wcfg -> body_defaults.sphere_fric_k;
     rb -> restitution = wcfg -> body_defaults.sphere_restitution;
     rb -> type = object_hull;
-    rb -> inertia_tensor_local = (math3) {{{(float) (iscale * unit.inertia [0][0]), 0.0f, 0.0f},
-                                           {0.0f, (float) (iscale * unit.inertia [1][1]), 0.0f},
-                                           {0.0f, 0.0f, (float) (iscale * unit.inertia [2][2])}}};
+    rb -> inertia_tensor_local = (math3) {{{(float) (iscale * build.diag [0]), 0.0f, 0.0f},
+                                           {0.0f, (float) (iscale * build.diag [1]), 0.0f},
+                                           {0.0f, 0.0f, (float) (iscale * build.diag [2])}}};
     /* The initializer left the SPHERE inverse for this radius/mass; the
      * composed truth replaces the whole pair (add_composite's convention:
      * both the authored tensor and its inverse come from the mesh, never
      * a type-default formula). */
     rb -> inverse_inertia_tensor_local =
-        (math3) {{{1.0f / (float) (iscale * unit.inertia [0][0]), 0.0f, 0.0f},
-                  {0.0f, 1.0f / (float) (iscale * unit.inertia [1][1]), 0.0f},
-                  {0.0f, 0.0f, 1.0f / (float) (iscale * unit.inertia [2][2])}}};
+        (math3) {{{1.0f / (float) (iscale * build.diag [0]), 0.0f, 0.0f},
+                  {0.0f, 1.0f / (float) (iscale * build.diag [1]), 0.0f},
+                  {0.0f, 0.0f, 1.0f / (float) (iscale * build.diag [2])}}};
     /* mass_is_composed: the tensor arrived through mesh_props (authored
      * truth), not a type-default formula — same protection class as the
      * composite's authored tensor (sanitize restores the inverse pair
      * from the authored tensor, never a sphere/cube formula). */
     rb -> mass_is_composed = true;
     rb -> hull_vert_base = vbase;
-    rb -> hull_vert_count = set.count;
+    rb -> hull_vert_count = build.count;
     rb -> hull_face_base = fbase;
-    rb -> hull_face_count = nf;
+    rb -> hull_face_count = build.nf;
     /* MIG WP2.6 2.6.6: renderer unit-mesh stamps — display-only, the
      * collision truth stays in the pool slices. */
     rb -> hull_kind = (int) kind;
@@ -2273,6 +2284,58 @@ static bool mpe_hull_slice_ok (const physics_world *world, const rigidbody *rb) 
     return true;
 }
 
+/* Restamp one hull body in place at new catalog sizes (same kind, mass
+ * preserved). Rebuilds through the exact spawn-time catalog path so pool
+ * vertices, inertia pair, bounding radius and (for the ellipsoid) the
+ * analytic semi-axes always agree with a fresh spawn at the new sizes.
+ * Vertex/face counts are kind-fixed, so the pool slices are overwritten
+ * in place (faces are the same static table). Every refusal (-1) happens
+ * before any mutation: bad id, non-hull/slice defect, bad sizes, bound
+ * outside [0.01,100], or non-finite/non-positive inertia leaves the body
+ * byte-identical. Success wakes the body and bumps the world revision
+ * (the part-edit contract: caches must treat it as a new physical
+ * object). The icosahedron ignores h, mirroring spawn. */
+int physics_world_restamp_hull (physics_world *world, uint32_t object_id, double s, double h) {
+    if (!world || !world -> bodies) { return -1; }
+    rigidbody *rb = physics_world_body_by_id (world, object_id);
+    if (!rb || !mpe_hull_slice_ok (world, rb)) { return -1; }
+    const mpe_hull_shape_kind kind = (mpe_hull_shape_kind) rb -> hull_kind;
+    if ((kind < mpe_hull_shape_prism) || (kind > mpe_hull_shape_ellipsoid)) { return -1; }
+    if (!(rb -> mass >= 1e-4f) || (rb -> mass > 1e6f)) { return -1; }
+    mpe_hull_catalog_build_t build;
+    if (mpe_hull_catalog_build (kind, s, h, &build) != 0) { return -1; }
+    if ((build.count != rb -> hull_vert_count) || (build.nf != rb -> hull_face_count)) { return -1; }
+    const double iscale = (double) rb -> mass / build.unit_mass;
+    if (!isfinite (iscale) || !(iscale > 0.0)) { return -1; }
+    double diag [3];
+    for (int i = 0; i < 3; i++) {
+        diag [i] = iscale * build.diag [i];
+        if (!isfinite (diag [i]) || !(diag [i] > 0.0)) { return -1; }
+    }
+    for (int i = 0; i < build.count; i++) {
+        world -> hull_verts [rb -> hull_vert_base + i] = build.local [i];
+    }
+    rb -> radius = (float) build.bound;
+    rb -> inertia_tensor_local = (math3) {{{(float) diag [0], 0.0f, 0.0f},
+                                           {0.0f, (float) diag [1], 0.0f},
+                                           {0.0f, 0.0f, (float) diag [2]}}};
+    rb -> inverse_inertia_tensor_local =
+        (math3) {{{1.0f / (float) diag [0], 0.0f, 0.0f},
+                  {0.0f, 1.0f / (float) diag [1], 0.0f},
+                  {0.0f, 0.0f, 1.0f / (float) diag [2]}}};
+    rb -> hull_size_s = (float) s;
+    rb -> hull_size_h = (float) h;
+    rb -> hull_analytic = (kind == mpe_hull_shape_ellipsoid) ? 1 : 0;
+    rb -> hull_semi_axes = (kind == mpe_hull_shape_ellipsoid)
+        ? (vector3) {(float) (s / 2.0), (float) (s / 2.0), (float) (h / 2.0)}
+        : (vector3) {0.0f, 0.0f, 0.0f};
+    rb -> is_sleeping = false;
+    rb -> sleep_timer = 0.0f;
+    rigidbody_sanitize (rb); /* composed guard: authored tensor passes through */
+    rigidbody_update_axes (rb);
+    physics_world_bump_revision (world);
+    return 0;
+}
 /* ---- MIG WP4 4.6q: analytic-ellipsoid pose helpers ----
  * The ell kind's collision truth is the ANALYTIC ellipsoid (semi-axes
  * (a, b, c) on the body frame; a = b = s/2, c = h/2), not its
