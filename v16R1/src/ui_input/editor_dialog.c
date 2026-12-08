@@ -1,5 +1,6 @@
 /* GTK4-PREP: GTK3 preserved under #else; GTK4 implementation follows. */
 #include "../mpe_engine.h"
+#include "cad_menus.h" /* a dialog closes the CAD menu level */
 #include <math.h>
 #include <stdlib.h>
 #include <stdio.h>
@@ -142,8 +143,7 @@ float open_numerical_input_dialog (GtkWidget *parent, const char *title, float c
 void editor_reset (void) {
     clear_selection ();
     main_inputs.is_menu_open = false;
-    cad_menus_set_level (0);
-    main_inputs.cad_menu_level = 0;
+    cad_menus_set_level (0); /* authoritative; st follows */
     main_inputs.spawner_menu_level = 0;
     main_inputs.velocity_menu_level = 0;
     main_inputs.object_menu_level = 0;

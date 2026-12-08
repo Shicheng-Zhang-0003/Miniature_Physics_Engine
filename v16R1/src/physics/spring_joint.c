@@ -61,6 +61,13 @@ int add_joint_by_ids (physics_world *world, uint32_t object_id_a, uint32_t objec
                       float spring_constant, float damping_coefficient) {
     if (!world) { return -1; }
     if ((object_id_a == 0) || (object_id_b == 0) || (object_id_a == object_id_b)) { return -1; }
+    /* Validation hygiene with teeth: NaN/Inf/negative ingress used to be
+     * stored, and a NaN rest length propagated straight through the force
+     * cap (NaN comparisons are false, so the cap never fired). k==0 and
+     * c==0 remain legal force-free joints. */
+    if ((!isfinite (equilibrium_length)) || (equilibrium_length < 0.0f) ||
+        (!isfinite (spring_constant)) || (spring_constant < 0.0f) ||
+        (!isfinite (damping_coefficient)) || (damping_coefficient < 0.0f)) { return -1; }
     for (int joint_index = 0; joint_index < mpe_max_joints; joint_index++) {
         if (!world -> spring_joints [joint_index].is_active) {
             world -> spring_joints [joint_index].object_id_a = object_id_a;
@@ -116,7 +123,12 @@ static void spring_apply_core_dt (physics_world *world, rigidbody *bodies, int b
             current_separation_distance = 0.0f;
         } else {
             spring_axis_direction = simd_scale (displacement_vector, 1.0f / current_separation_distance);
-        } float spring_extension = current_separation_distance - current_spring_joint -> equilibrium_length;
+        }
+        /* Defence in depth for joints loaded from older scenes/direct struct
+         * writes: a corrupt rest length must never poison the force path. */
+        float rest_length = current_spring_joint -> equilibrium_length;
+        if ((!isfinite (rest_length)) || (rest_length < 0.0f)) { rest_length = 0.0f; }
+        float spring_extension = current_separation_distance - rest_length;
         /* TRUTH: Courant stability guard (loud, not silent). Explicit Euler
          * is stable iff w*dt=sqrt(k/m_red)*dt<2. Above that the TRUE Hooke
          * force would explode; softening k to the stable limit preserves
@@ -171,7 +183,7 @@ static void spring_apply_core_dt (physics_world *world, rigidbody *bodies, int b
              * loudly-bounded instead of NaN. For pure Hooke set
              * joints.max_acceleration to its 10000 max. */
             float a3_reduced_mass = 1.0f / a3_inverse_mass_sum;
-            float a3_max_joint_force = a3_reduced_mass * mpe_world_cfg (world) -> joints.max_acceleration;
+            float a3_max_joint_force = a3_reduced_mass * mpe_world_step_cfg (world) -> joints.max_acceleration;
             float a3_force_length = vector3_length (net_joint_force);
             if ((a3_force_length > a3_max_joint_force) && (a3_force_length > math_epsilon)) { net_joint_force = simd_scale (net_joint_force, a3_max_joint_force / a3_force_length); }
         } rb_apply_forces_perfect (rigid_body_a, net_joint_force);

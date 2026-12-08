@@ -38,6 +38,11 @@ typedef enum {
 /* ------------------------------------------------------------------
  * The live config struct — all tunables grouped by domain
  * ------------------------------------------------------------------ */
+/* True substepping bounds. `timestep.max_substeps` is the GUI frame
+ * catch-up cap; these macros are for the separate full-step partition knob. */
+#define MPE_INTEGRATION_SUBSTEPS_MIN 1
+#define MPE_INTEGRATION_SUBSTEPS_MAX 8
+
 typedef struct {
     struct {
         float gravity;
@@ -49,7 +54,11 @@ typedef struct {
     } world;
     struct {
         int solver_iterations;
-        int max_substeps;
+        int max_substeps; /* GUI frame catch-up cap, NOT integration substeps */
+        /* 1 = today's single canonical step; 2..8 = N full physics steps
+         * inside one physics_world_step() call. Default-off because every
+         * pin, hash and trajectory in the suite assumes one 1/60 tick. */
+        int integration_substeps;
         float max_linear_speed;
         float max_angular_speed;
     } timestep;
@@ -87,6 +96,21 @@ typedef struct {
          * 0.1/0.2/0.5 to test the damped hypothesis against f10/f11 gates;
          * promotion requires stability proof, not a knob flip. */
         float warm_start_damping;
+        /* Opt-in exact cylinder SDF gate. 0 = shipped capsule-proxy
+         * narrowphase (byte-identical trajectories). 1 = reject a
+         * cylinder pair when the analytic-support GJK distance proves the
+         * two finite solids are separated, before the conservative manifold
+         * path runs. Flat caps and arbitrary relative orientations are
+         * represented exactly by the support functions, not by a sphere
+         * or hemispherical end cap. */
+        int exact_cylinder_sdf;
+        /* Opt-in conservative rotation-only CCD guard. 0 = shipped:
+         * a body with zero linear velocity has no sphere-sweep TOI, so a
+         * tumbling cylinder can pass an obstacle during its own spin.
+         * 1 = add each body's angular tip travel (|ω|·bounding_radius·dt)
+         * to its swept radius and emit an early conservative clamp when
+         * that tip travel closes the remaining gap. */
+        int ccd_rotation_guard;
     } solver;
     struct {
         float correction_factor;
@@ -111,6 +135,14 @@ typedef struct {
         float revolute_beta; /* FIX-AUDIT */
         float revolute_max_bias; /* FIX-AUDIT */
         float revolute_motor_gain; /* FIX-AUDIT */
+        /* Opt-in K-space constraint regularization (0 = shipped rigid rows).
+         * Dimensionless add to the ACTIVE revolute diagonals only; motor row
+         * stays untouched. Default-off: every pinned hinge trajectory/ERP
+         * gate assumes perfectly rigid rows. */
+        float revolute_cfm;
+        /* Opt-in accumulated-impulse warm start for revolute rows 0-4.
+         * 0 = shipped cold solve; motor row 5 is NEVER seeded or accumulated. */
+        float revolute_warm_start;
     } joints;
     struct {
         float floor_emergency_slop;
@@ -191,9 +223,10 @@ typedef struct {
     struct {
         /* MIG WP2 2.1 (charter §4.1, P2 ruling): per-composite part ceiling.
          * An assembly above the cap keeps its first max_parts and counts one
-         * mpe_clamp_composite_events substitute. Default 16 is the P2 cap;
-         * the schema ceiling is also 16, so configuration can only lower the
-         * ceiling, never silently raise the frozen cap. */
+         * mpe_clamp_composite_events substitute. Default 16 preserves the
+         * shipped P2 cap; WP7 7.0e raised the frozen MIG/CAD ceiling to 64,
+         * so the schema now accepts 1..64 (opt-in raise) while the world's
+         * hard ceiling remains MIG_SPEC_MAX_PARTS/CAD_MAX_PARTS = 64. */
         int max_parts;
 
         /* MIG WP2.5 2.5.0: convex hulls behind this flag. Every hull

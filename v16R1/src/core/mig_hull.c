@@ -736,6 +736,101 @@ mig_hull_err mig_hull_build_pyr3_equilateral (double s, double h,
     return mig_hull_point_set_add (out, 0.5 * s, MIG_HULL_SQRT3 / 6.0 * s, h);
 }
 
+/* ---- n-gonal ring family: exact-literal n=3,4 subset ----
+ * No trig exception: only √3 literals appear. The base ring is CENTRED on
+ * its centroid (unlike the legacy prism/pyr3 builders) so frustum top
+ * scaling is a pure homothety about the origin and the volume stays exact. */
+static int mig_hull_centred_ring_n (int n, double s, double q [4][2]) {
+    if (n == 3) {
+        q [0][0] = -0.5 * s; q [0][1] = -MIG_HULL_SQRT3 / 6.0 * s;
+        q [1][0] =  0.5 * s; q [1][1] = -MIG_HULL_SQRT3 / 6.0 * s;
+        q [2][0] =  0.0;     q [2][1] =  MIG_HULL_SQRT3 / 3.0 * s;
+        return 3;
+    }
+    if (n == 4) {
+        q [0][0] = -0.5 * s; q [0][1] = -0.5 * s;
+        q [1][0] =  0.5 * s; q [1][1] = -0.5 * s;
+        q [2][0] =  0.5 * s; q [2][1] =  0.5 * s;
+        q [3][0] = -0.5 * s; q [3][1] =  0.5 * s;
+        return 4;
+    }
+    return -1;
+}
+const int mig_hull_frustum3_faces [MIG_HULL_FRUSTUM3_FACES * 3] = {
+    0, 2, 1, 3, 4, 5,
+    0, 1, 4, 0, 4, 3,
+    1, 2, 5, 1, 5, 4,
+    2, 0, 3, 2, 3, 5,
+};
+const int mig_hull_frustum4_faces [MIG_HULL_FRUSTUM4_FACES * 3] = {
+    0, 3, 2, 0, 2, 1, 4, 5, 6, 4, 6, 7,
+    0, 1, 5, 0, 5, 4,
+    1, 2, 6, 1, 6, 5,
+    2, 3, 7, 2, 7, 6,
+    3, 0, 4, 3, 4, 7,
+};
+mig_hull_err mig_hull_build_frustum_n (int n, double s, double h, double top_scale,
+                                       mig_hull_point_set *out) {
+    if (!out) { return mig_hull_null; }
+    double q [4][2];
+    const int ring_n = mig_hull_centred_ring_n (n, s, q);
+    if (ring_n < 0) { return mig_hull_bad_count; }
+    if (!isfinite (s) || !isfinite (h) || !isfinite (top_scale) ||
+        s <= 0.0 || h <= 0.0 || top_scale <= 0.0) { return mig_hull_bad_point; }
+    for (int i = 0; i < ring_n; i++) {
+        mig_hull_err e = mig_hull_point_set_add (out, q [i][0], q [i][1], 0.0);
+        if (e != mig_hull_ok) { return e; }
+    }
+    for (int i = 0; i < ring_n; i++) {
+        mig_hull_err e = mig_hull_point_set_add (out, q [i][0] * top_scale, q [i][1] * top_scale, h);
+        if (e != mig_hull_ok) { return e; }
+    }
+    return mig_hull_ok;
+}
+const int mig_hull_pyramidn3_faces [MIG_HULL_PYRAMIDN3_FACES * 3] = {
+    0, 2, 1, 0, 1, 3, 1, 2, 3, 2, 0, 3,
+};
+const int mig_hull_pyramidn4_faces [MIG_HULL_PYRAMIDN4_FACES * 3] = {
+    0, 3, 2, 0, 2, 1,
+    0, 1, 4, 1, 2, 4, 2, 3, 4, 3, 0, 4,
+};
+mig_hull_err mig_hull_build_pyramid_n (int n, double s, double h,
+                                       mig_hull_point_set *out) {
+    if (!out) { return mig_hull_null; }
+    double q [4][2];
+    const int ring_n = mig_hull_centred_ring_n (n, s, q);
+    if (ring_n < 0) { return mig_hull_bad_count; }
+    if (!isfinite (s) || !isfinite (h) || s <= 0.0 || h <= 0.0) { return mig_hull_bad_point; }
+    for (int i = 0; i < ring_n; i++) {
+        mig_hull_err e = mig_hull_point_set_add (out, q [i][0], q [i][1], 0.0);
+        if (e != mig_hull_ok) { return e; }
+    }
+    return mig_hull_point_set_add (out, 0.0, 0.0, h);
+}
+const int mig_hull_bipyramid3_faces [MIG_HULL_BIPYRAMID3_FACES * 3] = {
+    0, 1, 3, 1, 2, 3, 2, 0, 3,
+    1, 0, 4, 2, 1, 4, 0, 2, 4,
+};
+const int mig_hull_bipyramid4_faces [MIG_HULL_BIPYRAMID4_FACES * 3] = {
+    0, 1, 4, 1, 2, 4, 2, 3, 4, 3, 0, 4,
+    1, 0, 5, 2, 1, 5, 3, 2, 5, 0, 3, 5,
+};
+mig_hull_err mig_hull_build_bipyramid_n (int n, double s, double h,
+                                         mig_hull_point_set *out) {
+    if (!out) { return mig_hull_null; }
+    double q [4][2];
+    const int ring_n = mig_hull_centred_ring_n (n, s, q);
+    if (ring_n < 0) { return mig_hull_bad_count; }
+    if (!isfinite (s) || !isfinite (h) || s <= 0.0 || h <= 0.0) { return mig_hull_bad_point; }
+    for (int i = 0; i < ring_n; i++) {
+        mig_hull_err e = mig_hull_point_set_add (out, q [i][0], q [i][1], 0.0);
+        if (e != mig_hull_ok) { return e; }
+    }
+    mig_hull_err e = mig_hull_point_set_add (out, 0.0, 0.0, h);
+    if (e != mig_hull_ok) { return e; }
+    return mig_hull_point_set_add (out, 0.0, 0.0, -h);
+}
+
 /* Regular icosahedron, edge 2 unscaled, scaled by a/2. The standard
  * 20-face table — outward winding proven by the gate (V > 0 and the
  * exact isotropic closed form). */

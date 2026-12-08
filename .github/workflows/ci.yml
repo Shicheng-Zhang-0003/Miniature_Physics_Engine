@@ -1,0 +1,95 @@
+name: MPE deterministic matrix + full verification
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  full-verification:
+    name: quick + physics + ASan/UBSan + MFS + TUI + GTK + contracts
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential clang pkg-config libgtk-4-dev libepoxy-dev libncurses-dev libx11-dev libwayland-dev
+      - name: Full verification profile
+        run: python3 tools/test_runner.py --profile full
+      - name: Flag + reproducibility contracts
+        run: make -C v16R1/src check-flags check-new-files
+
+  strict-gcc:
+    name: strict GCC hardening (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential pkg-config libgtk-4-dev libepoxy-dev libncurses-dev libx11-dev libwayland-dev
+      - name: GCC portability + hardening + strict-aliasing proof
+        run: make -C v16R1/src -j4 strict-gcc
+
+  matrix:
+    name: ${{ matrix.cc }} ${{ matrix.opt }} threads=${{ matrix.threads }}
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        cc: [gcc, clang]
+        opt: [-O0, -O2, -O3, -Os]
+        threads: [1, 4, 8]
+    env:
+      MPE_THREADS: ${{ matrix.threads }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential clang pkg-config libgtk-4-dev libepoxy-dev libncurses-dev
+      - name: Build headless targets
+        run: |
+          mkdir -p temp
+          make -C v16R1/src -B build_suite build_paranoia_determinism \
+            CC=${{ matrix.cc }} MPE_CI_OPT=${{ matrix.opt }} -j4
+      - name: Canonical suite
+        working-directory: v16R1/src
+        run: ./test_mpe_suite --all
+      - name: Determinism paranoia
+        working-directory: v16R1/src
+        run: ./test_paranoia_determinism
+      - name: Record cross-process hash
+        working-directory: v16R1/src
+        run: |
+          MPE_THREADS=${{ matrix.threads }} ./test_paranoia_determinism \
+            | sed -n 's/^\[INFO\] island_scene_hash=\([0-9a-f]*\).*/\1/p' \
+            > "${GITHUB_WORKSPACE}/hash-${{ matrix.cc }}-${{ matrix.opt }}-${{ matrix.threads }}.txt"
+          test -s "${GITHUB_WORKSPACE}/hash-${{ matrix.cc }}-${{ matrix.opt }}-${{ matrix.threads }}.txt"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: hash-${{ matrix.cc }}-${{ matrix.opt }}-${{ matrix.threads }}
+          path: hash-${{ matrix.cc }}-${{ matrix.opt }}-${{ matrix.threads }}.txt
+
+  determinism:
+    name: cross-toolchain bitwise parity
+    runs-on: ubuntu-24.04
+    needs: matrix
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: hash-*
+          path: hashes
+          merge-multiple: true
+      - name: All compiler/opt/thread combinations agree
+        run: |
+          files=$(find hashes -type f -name 'hash-*.txt' | wc -l)
+          test "$files" -eq 24
+          uniq=$(cat hashes/hash-*.txt | sort -u | wc -l)
+          echo "distinct hashes: $uniq"
+          test "$uniq" -eq 1

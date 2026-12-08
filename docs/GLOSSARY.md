@@ -12,7 +12,7 @@
 | **world** | `physics_world*` — one self-owned simulation: bodies, manifolds, config binding. The kernel holds **zero** global game-sim state. |
 | **composite** | `object_composite` — one rigid body carrying a per-world part pool slice. Parts share one COM, one velocity, one angular velocity, one rigid-body state. Not a welded chain (joints remain the connector system). Part indices are per-body monotonic and never reused. |
 | **part** | One primitive slice of a composite body. Part poses are assembly-frame; the body is born COM-framed (re-anchor via `mig_rebase_parts`). Part poses stored world-frame in the scene file. |
-| **hull** | `object_hull` (MIG WP2.6) — one convex mesh per body, vertices in the per-world hull pool, COM-local. The five catalog shapes (prism, pyr4, pyr3, icosahedron, ellipsoid) are exact-coordinate polyhedra built by `mig_hull_*` builders; collision consumption is gated on `composite.hull`. The renderer draws the same unit meshes scaled by the body's stamped (s, s, h), so the drawn surface is the collision surface. Scene save refuses hulls (SVF06). |
+| **hull** | `object_hull` (MIG WP2.6) — one convex mesh per body, vertices in the per-world hull pool, COM-local. The five catalog shapes (prism, pyr4, pyr3, icosahedron, ellipsoid) are exact-coordinate polyhedra built by `mig_hull_*` builders; collision consumption is gated on `composite.hull`. The renderer draws the same unit meshes scaled by the body's stamped (s, s, h), so the drawn surface is the collision surface. Scene v203 persists the catalog kind + `(s,h)` stamps and rebuilds geometry on load; older formats still refuse type 5 (SVF06). |
 | **rebase** | `mig_rebase_parts()` — shifts every part position by `-delta` (typically `-totals.com`) to turn an assembly-frame definition into a COM-framed one. Pure translation; no re-normalization, no reordering — part indices stay exactly as defined. |
 | **totals** | `mig_totals` — composed mass / COM / inertia about COM, computed by `mig_compose` in double precision, float-cast at the struct boundary. |
 | **ghost view** | Temporary rigidbody view copied from the parent body with per-part fields overridden (type, world pose, dimensions, mass, friction, restitution). Used by narrowphase so composite parts collide via existing primitive paths; thread-local storage avoids shared temporary writes. |
@@ -69,7 +69,7 @@
 | Term | Meaning |
 |---|---|
 | **profiles (quick / physics / full)** | The test-runner scopes: contracts + canonical suite; + legacy & paranoia bins; + sanitizers, MFS, TUI, build gates. |
-| **canonical suite** | The C regression suite (`v16R1/src/tests/mpe_suite_main.c`): registry floors prevent entries silently disappearing (currently 81 entries, 79 blocking + 2 informational). |
+| **canonical suite** | The C regression suite (`v16R1/src/tests/mpe_suite_main.c`): registry floors prevent entries silently disappearing (currently 120 entries, 118 blocking + 2 informational). |
 | **registry floor** | The minimum entry-count contract in the runner (`MIN_SUITE_ENTRIES` etc.) — deleting a test fails verification rather than quietly greening it. |
 | **QA run artifacts** | Timestamped per-run logs/JSON/JUnit under `temp/qa_runs/<UTC-stamp>/` (newest 10 kept). |
 | **paranoia suites** | The adversarial suite family (`tests/paranoia_*.c`): FP edges, integration corners, UAF/lifetime traps, determinism. |

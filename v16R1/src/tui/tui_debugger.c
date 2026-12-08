@@ -43,14 +43,8 @@
 /* ------------------------------------------------------------------ */
 /* Small shared helpers                                                */
 /* ------------------------------------------------------------------ */
-static const char *tui_type_str (object_type t) {
-    switch (t) {
-        case object_sphere:   return "SPH";
-        case object_cube:     return "CUB";
-        case object_cylinder: return "CYL";
-        case object_composite:return "CMP";
-        default:              return "???";
-    }
+static const char *tui_type_str (const rigidbody *rb) {
+    return mpe_object_type_code (rb);
 }
 static const char *tui_state_str (const rigidbody *rb) {
     if (!rb) { return "----"; }
@@ -156,7 +150,7 @@ static void tui_body_line (physics_world *world, int idx, char *buf, size_t sz) 
     float ws = vector3_length (rb -> angular_velocity);
     float ke = rb_get_kinetic_energy (rb);
     snprintf (buf, sz, "%3d id=%-5u %-3s p=(%+7.3f,%+7.3f,%+7.3f) |v|=%7.3f |w|=%7.3f m=%8.3f %-6s KE=%10.4f", idx,
-              rb -> object_id, tui_type_str (rb -> type), rb -> position.x, rb -> position.y, rb -> position.z, sp, ws, rb -> mass,
+              rb -> object_id, tui_type_str (rb), rb -> position.x, rb -> position.y, rb -> position.z, sp, ws, rb -> mass,
               tui_state_str (rb), ke);
 }
 static bool tui_body_visible (const tui_debugger_t *dbg, const rigidbody *rb) {
@@ -164,7 +158,7 @@ static bool tui_body_visible (const tui_debugger_t *dbg, const rigidbody *rb) {
     if (dbg -> filter_len <= 0) { return true; }
     char line [256];
     /* Match against "id type state" text. */
-    snprintf (line, sizeof (line), "%u %s %s", rb -> object_id, tui_type_str (rb -> type), tui_state_str (rb));
+    snprintf (line, sizeof (line), "%u %s %s", rb -> object_id, tui_type_str (rb), tui_state_str (rb));
     for (char *p = line; *p; p++) {
         if (*p >= 'A' && *p <= 'Z') { *p = (char) (*p + 32); }
     } char needle [64];
@@ -462,7 +456,7 @@ void tui_render_object_detail (tui_debugger_t *dbg) {
     char b0 [128], b1 [160], b2 [256];
     int r = 0;
     mvwprintw (dbg -> main_win, r++, 0, "OBJECT [%d] id=%u gen=%u type=%s %s", idx, rb -> object_id, rb -> object_generation,
-               tui_type_str (rb -> type), tui_state_str (rb));
+               tui_type_str (rb), tui_state_str (rb));
     tui_format_vector3 (b0, sizeof (b0), rb -> position, "pos=");
     tui_format_vector3 (b1, sizeof (b1), rb -> velocity, "vel=");
     mvwprintw (dbg -> main_win, r++, 0, "%.*s %.*s", w - 1, b0, (int) (w - 1), b1);

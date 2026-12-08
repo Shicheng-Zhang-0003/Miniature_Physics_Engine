@@ -191,13 +191,14 @@ static int a3_joint_solve_may_skip (int sleeping_a, int sleeping_b, int active_d
     if (active_drive) { return 0; }
     return sleeping_a && sleeping_b;
 }
+/* Wake, feedforward and the constraint row all use the same exported
+ * predicate; zero/invalid capacity means zero torque and zero row impulse. */
 static int a3_revolute_active_drive (const revolute_params *p) {
-    if (p -> motor_enabled && fabsf (p -> motor_target_speed) > 1e-9f) { return 1; }
-    return 0;
+    return constraint_revolute_motor_can_drive (p) ? 1 : 0;
 }
 void revolute_solve (revolute_params *p, rigidbody *body_a, rigidbody *body_b, float dt, const mpe_config_t *cfg) {
     const mpe_config_t *C = cfg ? cfg : &g_cfg;
-    if ((!p) || (!body_a) || (!body_b) || (dt <= 0.0f)) { return; }
+    if ((!p) || (!body_a) || (!body_b) || (!(dt > 0.0f)) || !isfinite (dt)) { return; }
     /* FIX-AUDIT-DESPOT: jointed bodies are force-woken here INTENTIONALLY
      * (FTC robots are always active; a sleeping hinge partner would freeze
      * the constraint). Sleep is still allowed when the joint is passive
@@ -240,6 +241,34 @@ void revolute_solve (revolute_params *p, rigidbody *body_a, rigidbody *body_b, f
         u_len = sqrtf (vector3_length_squared (u));
     } u = simd_scale (u, 1.0f / u_len);
     vector3 v = vector3_cross (axis_world, u); /* already unit length */
+    math3 I_inv_a = rigidbody_effective_inv_inertia (body_a);
+    math3 I_inv_b = rigidbody_effective_inv_inertia (body_b);
+    /* Opt-in accumulated-impulse warm start: apply the promoted seed ONCE on
+     * the first solve of this tick. Row 5 is the motor and is never seeded.
+     * Applying before the constraint velocity sample makes the subsequent
+     * solve compute only the remaining delta. */
+    if (p -> warm_pending && p -> warm_valid && C -> joints.revolute_warm_start > 0.0f) {
+        p -> warm_pending = false;
+        float scale = C -> joints.revolute_warm_start;
+        if (!isfinite (scale) || scale < 0.0f) { scale = 0.0f; }
+        if (scale > 1.0f) { scale = 1.0f; }
+        vector3 seed_p2p = {(float) (p -> warm_seed [0] * scale),
+                            (float) (p -> warm_seed [1] * scale),
+                            (float) (p -> warm_seed [2] * scale)};
+        vector3 seed_axis = simd_add (simd_scale (u, (float) (p -> warm_seed [3] * scale)),
+                                      simd_scale (v, (float) (p -> warm_seed [4] * scale)));
+        body_a -> velocity = simd_sub (body_a -> velocity, simd_scale (seed_p2p, inv_mass_a));
+        body_b -> velocity = simd_add (body_b -> velocity, simd_scale (seed_p2p, inv_mass_b));
+        body_a -> angular_velocity = simd_sub (
+            body_a -> angular_velocity,
+            math3_multiplication_vector3 (I_inv_a, simd_add (vector3_cross (r_a, seed_p2p), seed_axis)));
+        body_b -> angular_velocity = simd_add (
+            body_b -> angular_velocity,
+            math3_multiplication_vector3 (I_inv_b, simd_add (vector3_cross (r_b, seed_p2p), seed_axis)));
+        vel_a_at_anchor = simd_add (body_a -> velocity, vector3_cross (body_a -> angular_velocity, r_a));
+        vel_b_at_anchor = simd_add (body_b -> velocity, vector3_cross (body_b -> angular_velocity, r_b));
+        relative_velocity = simd_sub (vel_b_at_anchor, vel_a_at_anchor);
+    }
     /* Baumgarte bias for position error (point-to-point only; axis alignment is velocity-only).
      * TRUTH: velocity-level P2P bias solved INSIDE the iteration loop is
      * correct here (bias includes live rel_vel and converges; it is NOT the
@@ -262,8 +291,6 @@ void revolute_solve (revolute_params *p, rigidbody *body_a, rigidbody *body_b, f
         ? simd_scale (position_error, (baumgarte_beta / dt) * (max_bias_speed / bias_speed))
         : simd_scale (position_error, baumgarte_beta / dt);
     /* Effective mass/inertia. */
-    math3 I_inv_a = rigidbody_effective_inv_inertia (body_a);
-    math3 I_inv_b = rigidbody_effective_inv_inertia (body_b);
     math3 I_sum = math3_addition (I_inv_a, I_inv_b);
     /* Build 6×6 K-matrix (effective mass matrix for the 5 constraints + motor).
      * Rows 0-2: point-to-point (x, y, z)
@@ -372,16 +399,29 @@ void revolute_solve (revolute_params *p, rigidbody *body_a, rigidbody *body_b, f
      * The old code zeroed the motor<->p2p couplings UNCONDITIONALLY, calling
      * it "no linear coupling"; that comment was wrong (measured K[0][5] =
      * -0.45) and it silently corrupted every motor-driven solve. */
-    if (!p -> motor_enabled) {
+    /* A zero-torque (or invalid) motor is not a free hinge with an unlimited
+     * row: it is an INACTIVE constraint. Remove the row and its couplings so
+     * lambda[5] is identically zero and the anchor rows stay consistent. */
+    const bool motor_can_drive = constraint_revolute_motor_can_drive (p);
+    if (!motor_can_drive) {
         for (int i = 0; i < 6; i++) {
             K [i][5] = 0.0;
             K [5][i] = 0.0;
         }
         K [5][5] = 1.0; /* decoupled placeholder; never read (lambda[5] = 0) */
     }
-    /* Add regularization for numerical stability (tiny diagonal). */
+    /* Numerical floor always. OPT-IN CFM: K-space compliance on the five
+     * genuine hinge rows only. The motor row is deliberately excluded —
+     * softening it would change the saturated N*m budget semantics. The
+     * default is 0.0, so every shipped trajectory stays bitwise identical. */
     for (int i = 0; i < 6; i++)
         K [i][i] += 1e-10;
+    const double hinge_cfm = (C -> joints.revolute_cfm > 0.0f && isfinite (C -> joints.revolute_cfm))
+                                 ? (double) C -> joints.revolute_cfm
+                                 : 0.0;
+    if (hinge_cfm > 0.0) {
+        for (int i = 0; i < 5; i++) { K [i][i] += hinge_cfm; }
+    }
     /* DESPOT-2026-09-29: K is a J*M^-1*J^T Gram matrix, so it is PD by
      * construction. Prove it here rather than trusting it: a non-PD K means
      * the Jacobian and the impulse application have gone out of sync, and
@@ -403,7 +443,7 @@ void revolute_solve (revolute_params *p, rigidbody *body_a, rigidbody *body_b, f
     /* Motor row: -(along_axis_velocity - motor_target_speed), or 0 when
      * disabled (free spin: no constraint on the hinge axis). */
     float along_axis = vector3_dot (rel_ang, axis_world);
-    if (p -> motor_enabled) { rhs [5] = -(along_axis - p -> motor_target_speed); } else { rhs [5] = 0.0f; }
+    if (motor_can_drive) { rhs [5] = -(along_axis - p -> motor_target_speed); } else { rhs [5] = 0.0f; }
     /* Solve K * lambda = rhs (double). */
     double K_inv [6][6];
     if (!mat6_invert (K, K_inv)) {
@@ -411,21 +451,53 @@ void revolute_solve (revolute_params *p, rigidbody *body_a, rigidbody *body_b, f
         goto fallback_sequential;
     } double lambda [6];
     mat6_vec_mul_d (lambda, K_inv, rhs);
-    if (!p -> motor_enabled) {
-        lambda [5] = 0.0f; /* free hinge: never apply axis torque */
-    } else if (p -> motor_max_torque > 0.0f) {
-        /* Single-budget split drive (DESPOT-2026-10-01): torque reaches the
-         * bodies through TWO paths — the accumulator feedforward
-         * (revolute_apply_motor, integrated as torque*dt) AND this clamped
-         * constraint row. Old code clamped EACH to max_torque, so the sum
-         * drove up to 2x commanded torque. Each path now owns half the
-         * budget; the sum respects motor_max_torque while keeping the
-         * one-tick contact convergence the clamped row provides. */
-        float max_lam = 0.5f * p -> motor_max_torque * dt;
-        if (lambda [5] > max_lam)
-            lambda [5] = max_lam;
-        else if (lambda [5] < -max_lam)
-            lambda [5] = -max_lam;
+    if (!motor_can_drive) {
+        lambda [5] = 0.0f; /* inactive motor: zero row, anchor rows already consistent */
+    } else {
+        /* One cumulative N*m budget per tick, shared by the feedforward
+         * accumulator path and EVERY call to this constraint row. The old
+         * code gave each call half the budget, but solve() runs inside every
+         * iteration plus post passes, so a tick spent several times the
+         * commanded torque. */
+        float budget_left = p -> motor_max_torque - p -> motor_torque_banked -
+                            p -> motor_impulse_budget_used / dt;
+        if (!isfinite (budget_left) || budget_left < 0.0f) { budget_left = 0.0f; }
+        double max_lam = (double) budget_left * (double) dt;
+        double raw_lam = lambda [5];
+        if (lambda [5] > max_lam) { lambda [5] = max_lam; }
+        else if (lambda [5] < -max_lam) { lambda [5] = -max_lam; }
+        if (fabs (lambda [5] - raw_lam) > 0.0) {
+            /* Saturation changes lambda[5], so rows 0-4 must be re-solved with
+             * the prescribed motor impulse: rhs' = rhs - K[:,5]*lambda5.
+             * Reusing the 6x6 inverse with row/col 5 pinned to identity keeps
+             * the anchor rows consistent instead of leaving their old lambda
+             * (which was solved against the unclamped motor). */
+            double K_r [6][6], K_inv_r [6][6], rhs_r [6], lambda_r [6];
+            for (int i = 0; i < 6; i++) {
+                for (int j = 0; j < 6; j++) { K_r [i][j] = K [i][j]; }
+            }
+            for (int i = 0; i < 6; i++) { K_r [i][5] = 0.0; K_r [5][i] = 0.0; }
+            K_r [5][5] = 1.0;
+            for (int i = 0; i < 5; i++) { rhs_r [i] = rhs [i] - K [i][5] * lambda [5]; }
+            rhs_r [5] = lambda [5];
+            if (!mat6_invert (K_r, K_inv_r)) { goto fallback_sequential; }
+            mat6_vec_mul_d (lambda_r, K_inv_r, rhs_r);
+            for (int i = 0; i < 6; i++) { lambda [i] = lambda_r [i]; }
+        }
+        p -> motor_impulse_budget_used += fabsf ((float) lambda [5]);
+    }
+    /* Opt-in warm start: accumulate THIS solve's delta into the per-tick
+     * total. The motor row is excluded; saturation already happened above,
+     * so the cached value is the impulse actually delivered. Cleared by
+     * constraint_revolute_clear_warm() on setter/slot reuse and copied to
+     * the next seed by revolute_pre_step(). */
+    if (C -> joints.revolute_warm_start > 0.0f) {
+        for (int i = 0; i < 5; i++) {
+            float d = (float) lambda [i];
+            if (!isfinite (d)) { d = 0.0f; }
+            p -> warm_acc [i] += d;
+            if (!isfinite (p -> warm_acc [i])) { p -> warm_acc [i] = 0.0f; }
+        }
     }
     /* Apply impulses.
      * P2P impulse (3D): applied to both bodies.
@@ -528,7 +600,7 @@ void revolute_solve (revolute_params *p, rigidbody *body_a, rigidbody *body_b, f
         float inv_mass_sum = inv_mass_a + inv_mass_b;
         math3 k = {{{0.0f}}};
         for (int i = 0; i < 3; i++)
-            k.matrix [i][i] = inv_mass_sum;
+            k.matrix [i][i] = inv_mass_sum + (float) hinge_cfm;
         math3 term_a = math3_multiplication (skew_a, math3_multiplication (I_inv_a, skew_a));
         math3 term_b = math3_multiplication (skew_b, math3_multiplication (I_inv_b, skew_b));
         /* SUBTRACT rotational terms (S*M*S is negative-semidefinite; a
@@ -552,6 +624,9 @@ void revolute_solve (revolute_params *p, rigidbody *body_a, rigidbody *body_b, f
         vector3 perp_ang =
             simd_sub (rel_ang, simd_scale (axis_world, vector3_dot (rel_ang, axis_world)));
         math3 ang_mass = math3_addition (I_inv_a, I_inv_b);
+        if (hinge_cfm > 0.0) {
+            for (int i = 0; i < 3; i++) { ang_mass.matrix [i][i] += (float) hinge_cfm; }
+        }
         math3 ang_mass_inv = math3_inverse (ang_mass);
         vector3 ang_imp = simd_scale (math3_multiplication_vector3 (ang_mass_inv, perp_ang), -1.0f);
         body_a -> angular_velocity =
@@ -599,8 +674,25 @@ void revolute_solve (revolute_params *p, rigidbody *body_a, rigidbody *body_b, f
  * integrating live velocity and can never freeze-false; residual drift under
  * violent motion is honest and documented, not hidden. */
 void revolute_pre_step (revolute_params *p, rigidbody *body_a, rigidbody *body_b, float dt, const mpe_config_t *cfg) {
-    (void) cfg;
+    const mpe_config_t *C = cfg ? cfg : &g_cfg;
     if ((!p) || (!body_a) || (!body_b) || (!(dt > 0.0f))) { return; }
+    /* Opt-in warm start: promote last tick's accumulated row deltas to the
+     * seed ONCE per tick, before any solve call. Row 5 (motor) is excluded.
+     * Cold/default path leaves all warm fields zero and adds no work visible
+     * to the solver. */
+    if (C -> joints.revolute_warm_start > 0.0f && isfinite (C -> joints.revolute_warm_start)) {
+        bool any = false;
+        for (int i = 0; i < 5; i++) {
+            float acc = p -> warm_acc [i];
+            p -> warm_seed [i] = isfinite (acc) ? acc : 0.0f;
+            p -> warm_acc [i] = 0.0f;
+            if (p -> warm_seed [i] != 0.0f) { any = true; }
+        }
+        p -> warm_valid = any;
+        p -> warm_pending = any;
+    } else {
+        constraint_revolute_clear_warm (p);
+    }
     if (!p -> limits_enabled || !p -> angle_initialized) { return; }
     vector3 axis_world = vector4_rotate_to_vector3 (body_a -> orientation, vector3_normalisation (p -> axis_a));
     vector3 rel_ang = simd_sub (body_b -> angular_velocity, body_a -> angular_velocity);
@@ -1077,9 +1169,8 @@ void fixed_solve (fixed_params *p, rigidbody *body_a, rigidbody *body_b, float d
 void revolute_apply_motor (revolute_params *p, rigidbody *body_a, rigidbody *body_b, float dt,
                            const mpe_config_t *cfg) {
     const mpe_config_t *C = cfg ? cfg : &g_cfg;
-    (void) dt;
-    if ((!p) || (!p -> motor_enabled) || (!body_a) || (!body_b)) { return; }
-    if (!isfinite (p -> motor_target_speed) || !isfinite (p -> motor_max_torque) || p -> motor_max_torque <= 0.0f) { return; }
+    if ((!p) || (!body_a) || (!body_b) || (!(dt > 0.0f)) || !isfinite (dt)) { return; }
+    if (!constraint_revolute_motor_can_drive (p)) { return; }
     /* TRUTH: respect angle limits — driving into a limit fights the limit
      * impulse every tick (jitter + energy). Refuse to drive past stops. */
     if (p -> limits_enabled && p -> angle_initialized) {
@@ -1110,26 +1201,33 @@ void revolute_apply_motor (revolute_params *p, rigidbody *body_a, rigidbody *bod
      * per-tick velocity change cannot exceed the remaining error (no
      * overshoot): |Δw| <= |err|. Δw = torque*dt*inv_eff. */
     if (motor_gain > 50.0f) { motor_gain = 50.0f; }
+    /* Feedforward is first in the tick; the constraint row consumes the
+     * remainder. Both count against the same N*m command. */
+    float budget_left = p -> motor_max_torque - p -> motor_torque_banked -
+                        p -> motor_impulse_budget_used / dt;
+    if (!isfinite (budget_left) || budget_left <= 0.0f) { return; }
     float desired_torque = speed_error * motor_gain;
-    /* Half-budget here, half in the constraint row (see note above). */
-    float half_max = 0.5f * p -> motor_max_torque;
-    if (desired_torque > half_max) { desired_torque = half_max; }
-    if (desired_torque < -half_max) { desired_torque = -half_max; }
+    if (desired_torque > budget_left) { desired_torque = budget_left; }
+    if (desired_torque < -budget_left) { desired_torque = -budget_left; }
     /* Stability: no overshoot in one tick. */
     {
         float inv_sum = vector3_dot (
             axis_world, math3_multiplication_vector3 (math3_addition (rigidbody_effective_inv_inertia (body_a),
                                                                       rigidbody_effective_inv_inertia (body_b)),
                                                       axis_world));
-        if (inv_sum > 1e-12f && dt > 0.0f) {
+        if (inv_sum > 1e-12f) {
             float max_no_overshoot = fabsf (speed_error) / (dt * inv_sum);
             if (desired_torque > max_no_overshoot) { desired_torque = max_no_overshoot; } else if (desired_torque < -max_no_overshoot) { desired_torque = -max_no_overshoot; }
         }
     }
-    if (!isfinite (desired_torque)) { return; }
+    /* Re-clamp after the stability clamp: the actuator limit is hard. */
+    if (desired_torque > budget_left) { desired_torque = budget_left; }
+    if (desired_torque < -budget_left) { desired_torque = -budget_left; }
+    if (!isfinite (desired_torque) || desired_torque == 0.0f) { return; }
     vector3 drive_torque = simd_scale (axis_world, desired_torque);
     body_a -> torque_accumulator = simd_sub (body_a -> torque_accumulator, drive_torque);
     body_b -> torque_accumulator = simd_add (body_b -> torque_accumulator, drive_torque);
+    p -> motor_torque_banked += fabsf (desired_torque);
 } /* Distance: 1D constraint along the anchor axis. Preserves free rotation and
  * tangential motion; only the separation error is corrected. */
 void distance_solve (distance_params *p, rigidbody *body_a, rigidbody *body_b, float dt, const mpe_config_t *cfg) {

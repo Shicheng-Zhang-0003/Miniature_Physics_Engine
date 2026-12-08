@@ -1,13 +1,9 @@
-/* MIG WP7 7.0a: void math — the STANDALONE negative-mass compose core.
+/* MIG WP7 void math — signed negative-mass compose + void-aware bridge.
  *
- * "Standalone" is a hard property of this brick (the cad_editor.c
- * pattern): this TU compiles into the engine and suite builds but
- * NOTHING in the engine calls it yet — zero behavior change, verified
- * by the full battery being green. The hook-in (compose / add_composite
- * / render / scene consumption) is the NEXT brick, gated on this
- * module's compliance battery per the user's ruling: "make the code
- * separately and do not hook the code into the main system UNTIL we
- * have tested proper compliance and stability".
+ * The pure void composer is independently gated; `mig_void_make_bridge`
+ * hooks it into `physics_world_add_composite`, render/CCD/floor skips
+ * recognize void-typed parts, and scene persistence carries void records
+ * (v202). WP7 history records the separate-then-hook-in ruling.
  *
  * A void is SUBTRACTIVE material: the exact negative of a primitive's
  * mass contribution (WP7 plan, studies/void_objects_plan.md §3 — a
@@ -99,9 +95,10 @@ int mig_void_validate_record (const mig_part *p);
  * copy by -totals.com (mig_rebase_parts — ONE code path with
  * mig_make_bridge). Returns mig_void_err (mig_void_ok / the compose
  * refusal verbatim; mig_void_null for NULL/aliasing/negative-count
- * inputs). The engine's composite cap is frozen at 16; this helper's
- * internal partition scratch is sized for headroom beyond it — larger
- * counts refuse mig_void_null rather than ever overflowing. */
+ * inputs). The shipped `composite.max_parts` default is 16; the hard
+ * ceiling is 64. `MIG_VOID_BRIDGE_MAX` sizes the helper's fixed scratch
+ * for that ceiling; larger counts refuse mig_void_null rather than ever
+ * overflowing. */
 #define MIG_VOID_BRIDGE_MAX 64
 int mig_void_make_bridge (const mig_part *src, int count, mig_part *out_parts,
                           mig_bridge *out);

@@ -29,11 +29,13 @@
 static bool a3_contact_anisotropy_axis (const physics_world *world, const rigidbody *body_a, const rigidbody *body_b,
                                         vector3 *out_axis) {
     const rigidbody *owner = NULL;
+    const rigidbody *candidates[2] = {body_a, body_b};
     for (int side = 0; side < 2; side++) {
-        const rigidbody *rb = (side == 0) ? body_a : body_b;
-        if (rb && rb -> friction_anisotropic) {
+        const rigidbody *rb = candidates[side];
+        if (!(rb && rb -> friction_anisotropic)) { continue; }
+        if (!owner || rb -> object_id < owner -> object_id ||
+            (rb -> object_id == owner -> object_id && rb < owner)) {
             owner = rb;
-            break;
         }
     }
     if (!owner) { return false; }
@@ -114,6 +116,15 @@ static bool a3_task05_cached_impulses_are_usable (float normal_impulse, float ta
     if (fabsf (tangent_impulse) > 1000000.0f) { return false; }
     return true;
 }
+/* Opt-in only. The reserved compression field is garbage in legacy caches;
+ * reject it unless it is a finite, non-negative impulse in the same range
+ * the normal seed already accepts. */
+static float a3_task05_cached_compression (const physics_world *world, const cached_contact *cc) {
+    if ((!world) || (!world -> warm_start_compression_policy) || (!cc)) { return 0.0f; }
+    float comp = cc -> accumulated_compression_impulse;
+    if ((!isfinite (comp)) || (comp < 0.0f) || (comp >= 1.0e6f)) { return 0.0f; }
+    return comp;
+}
 static int contact_cache_match_role (const cached_contact *cc, uint32_t id_a, uint32_t id_b, uint32_t stamp_a,
                                      uint32_t stamp_b, uint8_t part_a, uint8_t part_b, vector3 local_a,
                                      vector3 local_b, float match_dist_sq) {
@@ -193,6 +204,7 @@ void collision_prepare_solver (struct physics_world *world, collision_data *sour
         cp -> accumulated_tangent_impulse = 0.0f;
         cp -> accumulated_tangent2_impulse = 0.0f;
         cp -> snap_friction_mu = -1.0f; /* unset until collision_snapshot_friction_mu runs */
+        float cached_compression = 0.0f;
         /* AUDIT: no velocity-level Baumgarte bias is computed here on
          * purpose (see header). g_cfg.solver.bias_factor drives the
          * positional split-impulse correction instead, where bias velocity
@@ -205,7 +217,7 @@ void collision_prepare_solver (struct physics_world *world, collision_data *sour
         uint32_t cache_stamp_b = a3_task05_body_property_stamp (m -> object_b);
         int cache_match_found = 0;
         /* Per-world warm-start match distance (was global). */
-        const mpe_config_t *prep_cfg = world ? mpe_world_cfg (world) : &g_cfg;
+        const mpe_config_t *prep_cfg = mpe_world_step_cfg (world);
         float prep_match_sq = prep_cfg -> solver.warm_start_match_dist_sq;
         /* Warm-start matching: strict both-side material-point coincidence
          * (see contact_cache_match_role). A hit adopts cached impulses at
@@ -229,6 +241,7 @@ void collision_prepare_solver (struct physics_world *world, collision_data *sour
                 if (role == 1) {
                     cp -> accumulated_normal_impulse = fmaxf (cc -> accumulated_normal_impulse, 0.0f);
                     cp -> accumulated_tangent_impulse = cc -> accumulated_tangent_impulse;
+                    cached_compression = a3_task05_cached_compression (world, cc);
                     cache_match_found = 1;
                     break;
                 } else if (role == 2) {
@@ -237,6 +250,7 @@ void collision_prepare_solver (struct physics_world *world, collision_data *sour
                      * the relative-velocity order. */
                     cp -> accumulated_normal_impulse = fmaxf (cc -> accumulated_normal_impulse, 0.0f);
                     cp -> accumulated_tangent_impulse = -cc -> accumulated_tangent_impulse;
+                    cached_compression = a3_task05_cached_compression (world, cc);
                     cache_match_found = 1;
                     break;
                 }
@@ -251,31 +265,19 @@ void collision_prepare_solver (struct physics_world *world, collision_data *sour
                 if (role == 1) {
                     cp -> accumulated_normal_impulse = fmaxf (cc -> accumulated_normal_impulse, 0.0f);
                     cp -> accumulated_tangent_impulse = cc -> accumulated_tangent_impulse;
+                    cached_compression = a3_task05_cached_compression (world, cc);
                     cache_match_found = 1;
                     break;
                 } else if (role == 2) {
                     cp -> accumulated_normal_impulse = fmaxf (cc -> accumulated_normal_impulse, 0.0f);
                     cp -> accumulated_tangent_impulse = -cc -> accumulated_tangent_impulse;
+                    cached_compression = a3_task05_cached_compression (world, cc);
                     cache_match_found = 1;
                     break;
                 }
             }
         }
         /* MPE_TASK_05_CACHE_MATCH_END */
-        if (world) {
-            if (cache_match_found) {
-                world -> contact_cache_hits++;
-                /* DESPOT-2026-10-07 LIE-02: hits_applied counts a seed that
-                 * survives the cone. With warm_start_damping > 0 the normal
-                 * is seeded (fn > 0), so the tangent clamp passes impulses
-                 * through and hits_applied > 0. With damping = 0 the normal
-                 * is cold-zeroed, fn == 0, and applied stays 0 while hits
-                 * grows — that was the dead-warm-start proof. */
-                if ((cp -> accumulated_normal_impulse > 0.0f) && (cp -> accumulated_tangent_impulse != 0.0f)) {
-                    world -> contact_cache_hits_applied++;
-                }
-            } else { world -> contact_cache_misses++; }
-        }
         /* PHYSICS-TRUTH: damped normal warm-start (DESPOT-2026-10-14).
          *
          * The cached normal impulse is scaled by solver.warm_start_damping
@@ -307,13 +309,27 @@ void collision_prepare_solver (struct physics_world *world, collision_data *sour
          * tangents through instead of zeroing them.
          */
         {
-            const mpe_config_t *wcfg = world ? mpe_world_cfg (world) : &g_cfg;
-            float damp = wcfg -> solver.warm_start_damping;
+            float damp = mpe_world_step_cfg (world) -> solver.warm_start_damping;
             if ((damp > 0.0f) && isfinite (damp)) {
                 if (damp > 1.0f) { damp = 1.0f; }
-                cp -> accumulated_normal_impulse *= damp;
-                if (world) { world -> contact_cache_hits_applied++; }
+                /* Post-restitution policy: last tick's RESTITUTION impulse
+                 * must not be replayed as this tick's support. Seed from
+                 * the saved pre-Poisson compression instead; base_normal
+                 * is then set from this seed below, so Poisson pays only
+                 * e * (this tick's new compression). */
+                if (cached_compression > 0.0f) {
+                    cp -> accumulated_normal_impulse = cached_compression * damp;
+                } else { cp -> accumulated_normal_impulse *= damp; }
             } else { cp -> accumulated_normal_impulse = 0.0f; }
+        }
+        /* Account AFTER the cold-start gate. The old order incremented
+         * hits_applied for a cached normal+tangent pair that was about to be
+         * zeroed by damp=0, contradicting the dead-warm-start invariant. */
+        if (world) {
+            if (cache_match_found) {
+                world -> contact_cache_hits++;
+                if (cp -> accumulated_normal_impulse > 0.0f) { world -> contact_cache_hits_applied++; }
+            } else { world -> contact_cache_misses++; }
         } vector3 va = simd_add (m -> object_a -> velocity, vector3_cross (m -> object_a -> angular_velocity, cp -> ra));
         vector3 vb = simd_add (m -> object_b -> velocity, vector3_cross (m -> object_b -> angular_velocity, cp -> rb));
         vector3 rel_vel = simd_sub (vb, va);
@@ -351,7 +367,7 @@ void collision_prepare_solver (struct physics_world *world, collision_data *sour
          * friction along a noise direction walks stacks sideways (F10
          * 10-stack ejects at 13 m/s with noise frames, stands with
          * adopted-or-zero). True sliding keeps the slip direction. */
-        const mpe_config_t *frame_cfg = world ? mpe_world_cfg (world) : &g_cfg;
+        const mpe_config_t *frame_cfg = mpe_world_step_cfg (world);
         float stick_thresh = frame_cfg -> solver.static_friction_thresh;
         if (!(stick_thresh > 0.0f) || !isfinite (stick_thresh)) { stick_thresh = 0.02f; }
         bool frame_sliding = (tangent_speed >= stick_thresh);
@@ -496,7 +512,7 @@ void collision_prepare_solver (struct physics_world *world, collision_data *sour
                  * at mu_s overestimates what the sweep allows (mu_k) and
                  * re-admits sideways energy through application. */
                     {
-                        const mpe_config_t *mu_cfg = world ? mpe_world_cfg (world) : &g_cfg;
+                        const mpe_config_t *mu_cfg = mpe_world_step_cfg (world);
                         float mks_a = m -> object_a ? m -> object_a -> friction_kinetic : 0.0f;
                         float mks_b = m -> object_b ? m -> object_b -> friction_kinetic : 0.0f;
                         float mu_k = (mks_a < mks_b) ? mks_a : mks_b;
@@ -563,7 +579,7 @@ void collision_prepare_solver (struct physics_world *world, collision_data *sour
      * path that snapshots post-force instead sees the tick's own injected
      * F*dt (0.117 m/s at 7N) above the static gate and wrongly solves the
      * whole tick kinetic (measured: mu_s=0.9/1.5 broke at ~5.9N). */
-    collision_snapshot_friction_mu (m, 1, world ? mpe_world_cfg (world) : &g_cfg);
+    collision_snapshot_friction_mu (m, 1, mpe_world_step_cfg (world));
 }
 static void collision_manifold_merge_sort (const float *keys, int *order, int *scratch, int n) {
     for (int i = 0; i < n; i++) {
@@ -962,12 +978,91 @@ void collision_apply_poisson_restitution (collision_data *manifolds, int manifol
         }
     }
 }
+/* Historical absolute-spin rolling resistance, retained ONLY for contacts
+ * between revolute-jointed bodies (one mechanism, not two free rolling
+ * surfaces). Kept verbatim from the v16R1 behavior so drive dynamics and
+ * measured baselines stay unchanged for wheel/chassis pairs. */
+static void a3_rolling_legacy_contact (collision_data *man, contact_point_data *cp, float dt, float rolling_mu,
+                                       float compression_impulse, float share_a, float share_b) {
+    float normal_force = compression_impulse / dt;
+    rigidbody *bodies [2] = {man -> object_a, man -> object_b};
+    vector3 rlev [2] = {cp -> ra, cp -> rb};
+    for (int bi = 0; bi < 2; bi++) {
+        rigidbody *bd = bodies [bi];
+        if ((!bd) || (bd -> static_state) || (bd -> is_sleeping) || (bd -> kinematic)) { continue; }
+        float pen_raw = (cp -> penetration > 0.0f) ? cp -> penetration : 0.0f;
+        float pen_eff = (pen_raw > 0.0005f) ? pen_raw : 0.0005f;
+        float r_eff = sqrtf (vector3_length_squared (rlev [bi]));
+        if ((!isfinite (r_eff)) || (r_eff < 1e-6f)) { continue; }
+        float patch = sqrtf (fmaxf (r_eff * pen_eff, 0.0f));
+        float patch_cap = 0.3f * r_eff;
+        if (patch > patch_cap) { patch = patch_cap; }
+        vector3 spin_n = simd_scale (man -> normal_vector, vector3_dot (bd -> angular_velocity, man -> normal_vector));
+        vector3 roll_w = simd_sub (bd -> angular_velocity, spin_n);
+        float roll_speed = vector3_length (roll_w);
+        if (roll_speed > 0.0001f) {
+            vector3 roll_axis = simd_scale (roll_w, 1.0f / roll_speed);
+            float inertia_axis = 1.0f / fmaxf (vector3_dot (roll_axis, math3_multiplication_vector3 (
+                                                               rigidbody_effective_inv_inertia (bd), roll_axis)), 1e-9f);
+            if (!isfinite (inertia_axis) || inertia_axis <= 0.0f) { continue; }
+            float share = (bi == 0) ? share_a : share_b;
+            float dw = share * rolling_mu * normal_force * r_eff * dt / inertia_axis;
+            if (!isfinite (dw) || dw < 0.0f) { continue; }
+            if (dw > roll_speed) { dw = roll_speed; }
+            bd -> angular_velocity = simd_sub (bd -> angular_velocity, simd_scale (roll_axis, dw));
+        }
+        float spin_speed = vector3_length (spin_n);
+        if (spin_speed > 0.0001f) {
+            vector3 spin_axis = simd_scale (spin_n, 1.0f / spin_speed);
+            float inertia_spin = 1.0f / fmaxf (vector3_dot (spin_axis, math3_multiplication_vector3 (
+                                                                rigidbody_effective_inv_inertia (bd), spin_axis)), 1e-9f);
+            if (!isfinite (inertia_spin) || inertia_spin <= 0.0f) { continue; }
+            float share_sp = (bi == 0) ? share_a : share_b;
+            float dw_spin = share_sp * rolling_mu * normal_force * patch * dt / inertia_spin;
+            if (!isfinite (dw_spin) || dw_spin < 0.0f) { continue; }
+            if (dw_spin > spin_speed) { dw_spin = spin_speed; }
+            bd -> angular_velocity = simd_sub (bd -> angular_velocity, simd_scale (spin_axis, dw_spin));
+        }
+    }
+}
+/* Shipped default: absolute-spin damping per responder. Kept as a whole
+ * function so no default trajectory changes when the opt-in relative law
+ * is disabled. */
+static void a3_rolling_legacy_all (collision_data *manifolds, int manifold_count, float dt, float rolling_mu) {
+    for (int m = 0; m < manifold_count; m++) {
+        collision_data *man = &manifolds [m];
+        bool b_dynamic = (man -> object_b) && (!man -> object_b -> static_state) && (!man -> object_b -> is_sleeping);
+        bool a_dynamic = (man -> object_a) && (!man -> object_a -> static_state) && (!man -> object_a -> is_sleeping);
+        float share_a = 1.0f, share_b = 1.0f;
+        if (a_dynamic && b_dynamic) {
+            float inv_a = rigidbody_effective_inv_mass (man -> object_a);
+            float inv_b = rigidbody_effective_inv_mass (man -> object_b);
+            double sum = (double) inv_a + (double) inv_b;
+            if (isfinite (sum) && sum > 1e-12) {
+                share_a = (float) ((double) inv_a / sum);
+                share_b = (float) ((double) inv_b / sum);
+                if (!isfinite (share_a) || share_a < 0.0f || share_a > 1.0f) { share_a = 0.5f; }
+                if (!isfinite (share_b) || share_b < 0.0f || share_b > 1.0f) { share_b = 0.5f; }
+            } else { share_a = share_b = 0.5f; }
+        }
+        for (int i = 0; i < man -> contact_count; i++) {
+            contact_point_data *cp = &man -> contacts [i];
+            float compression_impulse = cp -> base_compression_impulse;
+            if (!isfinite (compression_impulse) || compression_impulse <= 0.0f) { continue; }
+            a3_rolling_legacy_contact (man, cp, dt, rolling_mu, compression_impulse, share_a, share_b);
+        }
+    }
+}
 void collision_apply_rolling_resistance (collision_data *manifolds, int manifold_count, float dt,
-                                         const mpe_config_t *cfg) {
+                                         const mpe_config_t *cfg, struct physics_world *world) {
     const mpe_config_t *C = cfg ? cfg : &g_cfg;
     if ((!manifolds) || (manifold_count <= 0) || (dt <= 0.0f)) { return; }
     float rolling_mu = C -> world.rolling_resistance_coeff;
     if (rolling_mu <= 0.0f) { return; }
+    if ((!world) || (!world -> rolling_relative_policy)) {
+        a3_rolling_legacy_all (manifolds, manifold_count, dt, rolling_mu);
+        return;
+    }
     for (int m = 0; m < manifold_count; m++) {
         collision_data *man = &manifolds [m];
         /* Shared patch: split total dissipation across sides when BOTH bodies
@@ -981,6 +1076,21 @@ void collision_apply_rolling_resistance (collision_data *manifolds, int manifold
          * derived Coulomb/Hertz. */
         bool b_dynamic = (man -> object_b) && (!man -> object_b -> static_state) && (!man -> object_b -> is_sleeping);
         bool a_dynamic = (man -> object_a) && (!man -> object_a -> static_state) && (!man -> object_a -> is_sleeping);
+        /* Revolute-jointed bodies are one mechanism. Keep the historical
+         * absolute-spin damping for those internal contacts (the relative
+         * law belongs at contacts between independent bodies); this avoids
+         * fighting the hinge while preserving shipped drive dynamics. */
+        bool jointed_pair = false;
+        if (world && a_dynamic && b_dynamic) {
+            uint32_t oid_a = man -> object_a -> object_id;
+            uint32_t oid_b = man -> object_b -> object_id;
+            for (int ci = 0; ci < world -> revolute_constraint_count; ci++) {
+                const constraint *cc = &world -> revolute_constraints [ci];
+                if (!cc -> is_active) { continue; }
+                if ((cc -> body_id_a == oid_a && cc -> body_id_b == oid_b) ||
+                    (cc -> body_id_a == oid_b && cc -> body_id_b == oid_a)) { jointed_pair = true; break; }
+            }
+        }
         float share_a = 1.0f, share_b = 1.0f;
         if (a_dynamic && b_dynamic) {
             float inv_a = rigidbody_effective_inv_mass (man -> object_a);
@@ -1003,86 +1113,238 @@ void collision_apply_rolling_resistance (collision_data *manifolds, int manifold
             contact_point_data *cp = &man -> contacts [i];
             float compression_impulse = cp -> base_compression_impulse;
             if (!isfinite (compression_impulse) || compression_impulse <= 0.0f) { continue; }
+            if (jointed_pair) {
+                a3_rolling_legacy_contact (man, cp, dt, rolling_mu, compression_impulse,
+                                           share_a, share_b);
+                continue;
+            }
             {
                 /* Compression-only snapshot is captured just before the
                  * Poisson pass. Restitution reverses approach velocity but
-                 * does not increase the supporting normal force used here. */
+                 * does not increase the supporting normal force used here.
+                 *
+                 * Rolling/spin resistance is applied as an equal-and-opposite
+                 * angular impulse pair based on RELATIVE angular motion in the
+                 * contact frame. This avoids spurious dissipation when two
+                 * bodies share common-mode rotation. Static/kinematic/sleeping
+                 * bodies contribute their angular velocity to relative motion
+                 * but do not receive response. */
                 float normal_force = compression_impulse / dt;
-                rigidbody *bodies [2] = {man -> object_a, man -> object_b};
-                vector3 rlev [2] = {cp -> ra, cp -> rb};
+                rigidbody *bodies[2] = {man -> object_a, man -> object_b};
+                vector3 rlev[2] = {cp -> ra, cp -> rb};
+                vector3 omega[2] = {{0, 0, 0}, {0, 0, 0}};
+                vector3 roll_w[2] = {{0, 0, 0}, {0, 0, 0}};
+                vector3 spin_n[2] = {{0, 0, 0}, {0, 0, 0}};
+                bool responds[2] = {false, false};
+                float r_eff_body[2] = {0.0f, 0.0f};
+                float patch_body[2] = {0.0f, 0.0f};
                 for (int bi = 0; bi < 2; bi++) {
-                    rigidbody *bd = bodies [bi];
-                    if ((!bd) || (bd -> static_state) || (bd -> is_sleeping) || (bd -> kinematic)) { continue; }
-                    /* TRUTH: roll lever = |r| (contact radius, =R for spheres:
-                     * M=mu*N*R, standard Coulomb rolling resistance). Spin
-                     * lever = geometric overlap patch a=sqrt(R*pen_eff),
-                     * capped 0.3R (NOT Hertz: Hertz a^3=3NR/4E* needs elastic
-                     * moduli this engine does not model; the name was
-                     * mislabelled and is corrected here).
-                     * An earlier revision used patch for roll too, which
-                     * under-damped 28x (R=0.5,pen=0.5mm: R/patch~32) and
-                     * failed rolling_decay (15.8m vs 4-14m). Roll and spin
-                     * are different physics: roll resists translation via
-                     * R, spin resists yaw via patch. Slop zero-depth gets
-                     * pen_eff=0.5mm floor so resting spin still decays.
-                     * DESPOT-2026-10-13: that 0.5mm floor MANUFACTURES
-                     * overlap for zero-depth contacts (non-conservative,
-                     * silent) and uses pre-solve penetration, not the
-                     * post-split residual. Kept: without it resting yaw
-                     * never decays. Bounded, not derived. */
+                    rigidbody *bd = bodies[bi];
+                    if (!bd) { continue; }
+                    omega[bi] = bd -> angular_velocity;
+                    spin_n[bi] = simd_scale (man -> normal_vector,
+                                             vector3_dot (omega[bi], man -> normal_vector));
+                    roll_w[bi] = simd_sub (omega[bi], spin_n[bi]);
+                    responds[bi] = (!bd -> static_state) && (!bd -> is_sleeping) && (!bd -> kinematic) &&
+                                   (rigidbody_effective_inv_mass (bd) > 0.0f);
                     float pen_raw = (cp -> penetration > 0.0f) ? cp -> penetration : 0.0f;
                     float pen_eff = (pen_raw > 0.0005f) ? pen_raw : 0.0005f;
-                    float r_eff = sqrtf (vector3_length_squared (rlev [bi]));
-                    if ((!isfinite (r_eff)) || (r_eff < 1e-6f)) { continue; }
-                    float patch = sqrtf (fmaxf (r_eff * pen_eff, 0.0f));
-                    float patch_cap = 0.3f * r_eff;
-                    if (patch > patch_cap) { patch = patch_cap; }
-                    /* Rolling part: oppose tangential-plane spin, lever=|r|
-                     * (contact radius: M=mu*N*R, standard Coulomb rolling
-                     * resistance). Applies to all shapes; boxes in face
-                     * contact get tipping damping that settles stacks
-                     * (verified: F10 10-stack calm, 6-cube holds). Spin
-                     * below uses the Hertz patch. */
-                    vector3 spin_n =
-                        simd_scale (man -> normal_vector, vector3_dot (bd -> angular_velocity, man -> normal_vector));
-                    vector3 roll_w = simd_sub (bd -> angular_velocity, spin_n);
-                    float roll_speed = vector3_length (roll_w);
-                    if (roll_speed > 0.0001f) {
-                        vector3 roll_axis = simd_scale (roll_w, 1.0f / roll_speed);
-                        float inertia_axis =
-                            1.0f / fmaxf (vector3_dot (roll_axis, math3_multiplication_vector3 (
-                                                                      rigidbody_effective_inv_inertia (bd), roll_axis)),
-                                          1e-9f);
-                        if (!isfinite (inertia_axis) || inertia_axis <= 0.0f) { continue; }
-                        float share = (bi == 0) ? share_a : share_b;
-                        float dw = share * rolling_mu * normal_force * r_eff * dt / inertia_axis;
-                        if (!isfinite (dw) || dw < 0.0f) { continue; }
-                        if (dw > roll_speed) { dw = roll_speed; }
-                        bd -> angular_velocity =
-                            simd_sub (bd -> angular_velocity, simd_scale (roll_axis, dw));
+                    float r_eff = sqrtf (vector3_length_squared (rlev[bi]));
+                    if (isfinite (r_eff) && r_eff >= 1e-6f) {
+                        r_eff_body[bi] = r_eff;
+                        float patch = sqrtf (fmaxf (r_eff * pen_eff, 0.0f));
+                        float patch_cap = 0.3f * r_eff;
+                        if (patch > patch_cap) { patch = patch_cap; }
+                        patch_body[bi] = patch;
                     }
-                    /* Spin part: same patch. */
-                    float spin_speed = vector3_length (spin_n);
-                    if (spin_speed > 0.0001f) {
-                        vector3 spin_axis = simd_scale (spin_n, 1.0f / spin_speed);
-                        float inertia_spin =
-                            1.0f / fmaxf (vector3_dot (spin_axis, math3_multiplication_vector3 (
-                                                                      rigidbody_effective_inv_inertia (bd), spin_axis)),
-                                          1e-9f);
-                        if (!isfinite (inertia_spin) || inertia_spin <= 0.0f) { continue; }
-                        float share_sp = (bi == 0) ? share_a : share_b;
-                        float dw_spin = share_sp * rolling_mu * normal_force * patch * dt / inertia_spin;
-                        if (!isfinite (dw_spin) || dw_spin < 0.0f) { continue; }
-                        if (dw_spin > spin_speed) { dw_spin = spin_speed; }
-                        bd -> angular_velocity =
-                            simd_sub (bd -> angular_velocity, simd_scale (spin_axis, dw_spin));
+                }
+                if (!(responds[0] || responds[1])) { continue; }
+
+                /* Rolling part: oppose relative tangential-plane spin.
+                 * Lever = |r| (contact radius). */
+                vector3 rel_roll = simd_sub (roll_w[0], roll_w[1]);
+                float rel_roll_speed = vector3_length (rel_roll);
+                if (rel_roll_speed > 0.0001f) {
+                    vector3 roll_axis = simd_scale (rel_roll, 1.0f / rel_roll_speed);
+                    float invI_sum = 0.0f;
+                    float invI_body[2] = {0.0f, 0.0f};
+                    for (int bi = 0; bi < 2; bi++) {
+                        if (!responds[bi]) { continue; }
+                        math3 invI = rigidbody_effective_inv_inertia (bodies[bi]);
+                        float invI_axis = vector3_dot (roll_axis, math3_multiplication_vector3 (invI, roll_axis));
+                        if (isfinite (invI_axis) && invI_axis > 0.0f) {
+                            invI_body[bi] = invI_axis;
+                            invI_sum += invI_axis;
+                        }
+                    }
+                    if (invI_sum > 0.0f) {
+                        float r_eff_pair = 0.0f;
+                        float pair_denom = 0.0f;
+                        for (int bi = 0; bi < 2; bi++) {
+                            if (!responds[bi] || r_eff_body[bi] <= 0.0f) { continue; }
+                            r_eff_pair += r_eff_body[bi];
+                            pair_denom += 1.0f;
+                        }
+                        if (pair_denom > 0.0f) { r_eff_pair /= pair_denom; }
+                        float dOmega_max = rolling_mu * normal_force * r_eff_pair * dt * invI_sum;
+                        if (isfinite (dOmega_max) && dOmega_max > 0.0f) {
+                            if (dOmega_max > rel_roll_speed) { dOmega_max = rel_roll_speed; }
+                            for (int bi = 0; bi < 2; bi++) {
+                                if (!responds[bi] || invI_body[bi] <= 0.0f) { continue; }
+                                float sign = (bi == 0) ? -1.0f : 1.0f;
+                                float dw = sign * dOmega_max * (invI_body[bi] / invI_sum);
+                                bodies[bi] -> angular_velocity =
+                                    simd_add (bodies[bi] -> angular_velocity, simd_scale (roll_axis, dw));
+                            }
+                        }
+                    }
+                }
+
+                /* Spin part: oppose relative spin around the contact normal. */
+                vector3 rel_spin = simd_sub (spin_n[0], spin_n[1]);
+                float rel_spin_speed = vector3_length (rel_spin);
+                if (rel_spin_speed > 0.0001f) {
+                    vector3 spin_axis = simd_scale (rel_spin, 1.0f / rel_spin_speed);
+                    float invI_sum = 0.0f;
+                    float invI_body[2] = {0.0f, 0.0f};
+                    for (int bi = 0; bi < 2; bi++) {
+                        if (!responds[bi]) { continue; }
+                        math3 invI = rigidbody_effective_inv_inertia (bodies[bi]);
+                        float invI_axis = vector3_dot (spin_axis, math3_multiplication_vector3 (invI, spin_axis));
+                        if (isfinite (invI_axis) && invI_axis > 0.0f) {
+                            invI_body[bi] = invI_axis;
+                            invI_sum += invI_axis;
+                        }
+                    }
+                    if (invI_sum > 0.0f) {
+                        float patch_pair = 0.0f;
+                        float pair_denom = 0.0f;
+                        for (int bi = 0; bi < 2; bi++) {
+                            if (!responds[bi] || patch_body[bi] <= 0.0f) { continue; }
+                            patch_pair += patch_body[bi];
+                            pair_denom += 1.0f;
+                        }
+                        if (pair_denom > 0.0f) { patch_pair /= pair_denom; }
+                        float dOmega_max = rolling_mu * normal_force * patch_pair * dt * invI_sum;
+                        if (isfinite (dOmega_max) && dOmega_max > 0.0f) {
+                            if (dOmega_max > rel_spin_speed) { dOmega_max = rel_spin_speed; }
+                            for (int bi = 0; bi < 2; bi++) {
+                                if (!responds[bi] || invI_body[bi] <= 0.0f) { continue; }
+                                float sign = (bi == 0) ? -1.0f : 1.0f;
+                                float dw = sign * dOmega_max * (invI_body[bi] / invI_sum);
+                                bodies[bi] -> angular_velocity =
+                                    simd_add (bodies[bi] -> angular_velocity, simd_scale (spin_axis, dw));
+                            }
+                        }
+                    }
+                }
+
+                /* Common-mode rolling/spin damping for two dynamic responders.
+                 * Equal delta to both bodies preserves relative motion (no
+                 * spurious relative torque) while damping stack-rocking. Skip
+                 * jointed pairs (e.g. wheel-chassis revolutes) so drive contacts
+                 * keep their normal rolling behavior. */
+                if (responds[0] && responds[1]) {
+                    vector3 cur_omega[2] = {bodies[0] -> angular_velocity, bodies[1] -> angular_velocity};
+                    vector3 cur_spin[2];
+                    vector3 cur_roll[2];
+                    for (int bi = 0; bi < 2; bi++) {
+                        cur_spin[bi] = simd_scale (man -> normal_vector,
+                                                   vector3_dot (cur_omega[bi], man -> normal_vector));
+                        cur_roll[bi] = simd_sub (cur_omega[bi], cur_spin[bi]);
+                    }
+                    vector3 common_roll = simd_scale (simd_add (cur_roll[0], cur_roll[1]), 0.5f);
+                    float common_roll_speed = vector3_length (common_roll);
+                    if (common_roll_speed > 0.0001f) {
+                        vector3 axis = simd_scale (common_roll, 1.0f / common_roll_speed);
+                        float r_eff_pair = 0.0f, pair_denom = 0.0f;
+                        for (int bi = 0; bi < 2; bi++) {
+                            if (r_eff_body[bi] <= 0.0f) { continue; }
+                            r_eff_pair += r_eff_body[bi];
+                            pair_denom += 1.0f;
+                        }
+                        if (pair_denom > 0.0f) { r_eff_pair /= pair_denom; }
+                        float invI_sum = 0.0f;
+                        float invI_body[2] = {0.0f, 0.0f};
+                        for (int bi = 0; bi < 2; bi++) {
+                            math3 invI = rigidbody_effective_inv_inertia (bodies[bi]);
+                            float invI_axis = vector3_dot (axis, math3_multiplication_vector3 (invI, axis));
+                            if (isfinite (invI_axis) && invI_axis > 0.0f) { invI_body[bi] = invI_axis; invI_sum += invI_axis; }
+                        }
+                        if (invI_sum > 0.0f) {
+                            float dOmega_max = 0.5f * rolling_mu * normal_force * r_eff_pair * dt * invI_sum;
+                            if (isfinite (dOmega_max) && dOmega_max > 0.0f) {
+                                if (dOmega_max > common_roll_speed) { dOmega_max = common_roll_speed; }
+                                float dw = -dOmega_max * 0.5f;
+                                for (int bi = 0; bi < 2; bi++) {
+                                    if (invI_body[bi] <= 0.0f) { continue; }
+                                    bodies[bi] -> angular_velocity =
+                                        simd_add (bodies[bi] -> angular_velocity, simd_scale (axis, dw));
+                                }
+                            }
+                        }
+                    }
+                    vector3 common_spin = simd_scale (simd_add (cur_spin[0], cur_spin[1]), 0.5f);
+                    float common_spin_speed = vector3_length (common_spin);
+                    if (common_spin_speed > 0.0001f) {
+                        vector3 axis = simd_scale (common_spin, 1.0f / common_spin_speed);
+                        float patch_pair = 0.0f, pair_denom = 0.0f;
+                        for (int bi = 0; bi < 2; bi++) {
+                            if (patch_body[bi] <= 0.0f) { continue; }
+                            patch_pair += patch_body[bi];
+                            pair_denom += 1.0f;
+                        }
+                        if (pair_denom > 0.0f) { patch_pair /= pair_denom; }
+                        float invI_sum = 0.0f;
+                        float invI_body[2] = {0.0f, 0.0f};
+                        for (int bi = 0; bi < 2; bi++) {
+                            math3 invI = rigidbody_effective_inv_inertia (bodies[bi]);
+                            float invI_axis = vector3_dot (axis, math3_multiplication_vector3 (invI, axis));
+                            if (isfinite (invI_axis) && invI_axis > 0.0f) { invI_body[bi] = invI_axis; invI_sum += invI_axis; }
+                        }
+                        if (invI_sum > 0.0f) {
+                            float dOmega_max = 0.5f * rolling_mu * normal_force * patch_pair * dt * invI_sum;
+                            if (isfinite (dOmega_max) && dOmega_max > 0.0f) {
+                                if (dOmega_max > common_spin_speed) { dOmega_max = common_spin_speed; }
+                                float dw = -dOmega_max * 0.5f;
+                                for (int bi = 0; bi < 2; bi++) {
+                                    if (invI_body[bi] <= 0.0f) { continue; }
+                                    bodies[bi] -> angular_velocity =
+                                        simd_add (bodies[bi] -> angular_velocity, simd_scale (axis, dw));
+                                }
+                            }
+                        }
                     }
                 }
             }
         }
     }
 }
-void collision_apply_split_impulse (collision_data *manifolds, int manifold_count, float dt, const mpe_config_t *cfg) {
+/* Opt-in angular split scratch. Pseudo impulses are POSITION-only: they
+ * rotate orientation directly and never touch velocity/angular_velocity.
+ * det_sin/det_cos keep the rotor bitwise deterministic (same contract as
+ * rb_integrate_orientation). */
+static void collision_apply_pseudo_rotation (rigidbody *body, vector3 delta_angle) {
+    if ((!body) || (rigidbody_effective_inv_mass (body) <= 0.0f)) { return; }
+    float angle = vector3_length (delta_angle);
+    if (!isfinite (angle) || !(angle > 1.0e-9f)) { return; }
+    if (angle > 0.25f) { angle = 0.25f; } /* opt-in guard: no teleport spins */
+    vector3 axis = simd_scale (delta_angle, 1.0f / angle);
+    double half = 0.5 * (double) angle;
+    double s = det_sin (half);
+    double c = det_cos (half);
+    vector4 rotor = {(float) c, (float) (axis.x * s), (float) (axis.y * s), (float) (axis.z * s)};
+    body -> orientation = vector4_normalisation (vector4_multiplication (rotor, body -> orientation));
+    rigidbody_update_axes (body);
+}
+static void collision_refresh_inertia_for_pose (rigidbody *body) {
+    if ((!body) || (rigidbody_effective_inv_mass (body) <= 0.0f)) { return; }
+    math3 R = vector4_to_math3 (body -> orientation);
+    math3 Rt = math3_transposition (R);
+    body -> inverse_inertia_system = math3_multiplication (R, math3_multiplication (body -> inverse_inertia_tensor_local, Rt));
+}
+void collision_apply_split_impulse_world (collision_data *manifolds, int manifold_count, float dt,
+                                           const mpe_config_t *cfg, physics_world *world) {
     const mpe_config_t *C = cfg ? cfg : &g_cfg;
     if ((!manifolds) || (manifold_count <= 0) || (!(dt > 0.0f))) { return; }
     float slop = C -> solver.penetration_slop;
@@ -1113,6 +1375,10 @@ void collision_apply_split_impulse (collision_data *manifolds, int manifold_coun
     if (wake_depth > 0.1f) { mpe_note_solver_clamp ("split wake_depth", (double) wake_depth, 0.1); wake_depth = 0.1f; }
     for (int m = 0; m < manifold_count; m++) {
         collision_data *man = &manifolds [m];
+        /* A zero-contact manifold carries no depth to project. The depth
+         * seed below read contacts[0] unconditionally, so a late-zeroed
+         * manifold could translate bodies with no contact at all. */
+        if (man -> contact_count <= 0) { continue; }
         rigidbody *body_a = man -> object_a;
         rigidbody *body_b = man -> object_b;
         if ((!body_a) || (!body_b)) { continue; }
@@ -1266,6 +1532,68 @@ void collision_apply_split_impulse (collision_data *manifolds, int manifold_coun
                 }
             } continue;
         }
+        if (world && world -> angular_split_policy) {
+            /* Opt-in Catto-style positional projection with lever arms.
+             * Shared Gauss-Seidel: each contact's pseudo impulse is clamped
+             * >= 0 and accumulated in the reserved scratch slot, so a
+             * 4-point manifold SHARES one correction instead of applying
+             * four full corrections. Position and orientation only; the
+             * velocity solver/restitution/friction never see these impulses. */
+            for (int i = 0; i < man -> contact_count; i++) {
+                man -> contacts [i].accumulated_compression_impulse = 0.0f;
+            }
+            for (int pass = 0; pass < 4; pass++) {
+                for (int i = 0; i < man -> contact_count; i++) {
+                    contact_point_data *cp = &man -> contacts [i];
+                    float target = beta * (cp -> penetration - slop);
+                    if (!(target > 0.0f)) { continue; }
+                    if (target > max_corr) { target = max_corr; }
+                    vector3 ra = collision_body_local_to_world_offset (body_a, cp -> local_position_a);
+                    vector3 rb = collision_body_local_to_world_offset (body_b, cp -> local_position_b);
+                    vector3 ra_n = vector3_cross (ra, man -> normal_vector);
+                    vector3 rb_n = vector3_cross (rb, man -> normal_vector);
+                    float k = inv_a + inv_b +
+                              vector3_dot (ra_n, math3_multiplication_vector3 (
+                                  rigidbody_effective_inv_inertia (body_a), ra_n)) +
+                              vector3_dot (rb_n, math3_multiplication_vector3 (
+                                  rigidbody_effective_inv_inertia (body_b), rb_n));
+                    if (!(k > 1.0e-8f) || !isfinite (k)) { continue; }
+                    float lambda = (target - cp -> accumulated_compression_impulse) / k;
+                    float next_acc = fmaxf (cp -> accumulated_compression_impulse + lambda, 0.0f);
+                    lambda = next_acc - cp -> accumulated_compression_impulse;
+                    if (!(lambda > 0.0f) || !isfinite (lambda)) { continue; }
+                    cp -> accumulated_compression_impulse = next_acc;
+                    vector3 impulse = simd_scale (man -> normal_vector, lambda);
+                    vector3 delta_a = math3_multiplication_vector3 (
+                        rigidbody_effective_inv_inertia (body_a), vector3_cross (ra, impulse));
+                    vector3 delta_b = math3_multiplication_vector3 (
+                        rigidbody_effective_inv_inertia (body_b), vector3_cross (rb, impulse));
+                    if (inv_a > 0.0f) {
+                        body_a -> position = simd_sub (body_a -> position, simd_scale (impulse, inv_a));
+                        collision_apply_pseudo_rotation (body_a, simd_scale (delta_a, -1.0f));
+                        collision_refresh_inertia_for_pose (body_a);
+                    }
+                    if (inv_b > 0.0f) {
+                        body_b -> position = simd_add (body_b -> position, simd_scale (impulse, inv_b));
+                        collision_apply_pseudo_rotation (body_b, delta_b);
+                        collision_refresh_inertia_for_pose (body_b);
+                    }
+                    /* Contact point follows the A-side surface; refresh the
+                     * B-side local coordinate and both solver levers so the
+                     * rolling pass later in the tick reads a consistent frame. */
+                    cp -> position = simd_add (body_a -> position, collision_body_local_to_world_offset (
+                        body_a, cp -> local_position_a));
+                    cp -> ra = simd_sub (cp -> position, body_a -> position);
+                    cp -> rb = simd_sub (cp -> position, body_b -> position);
+                    cp -> local_position_b = collision_world_offset_to_body_local (body_b, cp -> rb);
+                }
+            }
+            if (corr > wake_depth) {
+                if (!body_a -> static_state) { rigidbody_wake (body_a); }
+                if (!body_b -> static_state) { rigidbody_wake (body_b); }
+            }
+            continue;
+        }
         vector3 shift = simd_scale (man -> normal_vector, corr / inv_sum);
         /* TRUTH: kinematic has stored inv!=0 but effective 0. Old
          * !static_state moved kinematics, corrupting prescribed motion.
@@ -1278,4 +1606,7 @@ void collision_apply_split_impulse (collision_data *manifolds, int manifold_coun
             if (!body_b -> static_state) { rigidbody_wake (body_b); }
         }
     }
+}
+void collision_apply_split_impulse (collision_data *manifolds, int manifold_count, float dt, const mpe_config_t *cfg) {
+    collision_apply_split_impulse_world (manifolds, manifold_count, dt, cfg, NULL);
 }

@@ -70,6 +70,7 @@ static void print_help (const char *prog) {
     printf ("  --broadphase NAME    hash (default) or registered foreign backend\n");
     printf ("  --solver NAME        seq-impulse (default) or registered foreign backend\n");
     printf ("  --shell              run the headless command shell (the full engine without a display)\n");
+    printf ("  --dt SECONDS         headless-shell tick size (default 1/60)\n");
     printf ("  --ticks N            ticks to run in live mode before auto-exit (0 = run forever)\n");
     printf ("  --help               this text\n");
     printf ("\nLive keys: 1..5 screens, Tab cycle, j/k select, Space pause, s step,\n");
@@ -386,6 +387,11 @@ int main (int argc, char *argv []) {
             want_solver = argv [++i];
         } else if (strcmp (argv [i], "--ticks") == 0 && i + 1 < argc) {
             live_ticks = tui_parse_count (argv [++i], 0);
+        } else if (strcmp (argv [i], "--dt") == 0 && i + 1 < argc) {
+            /* The headless shell owns --dt (tui_shell_run validates/consumes
+             * it); accept it here so the outer parser does not reject a
+             * documented shell option before the shell is dispatched. */
+            i++;
         } else if (strcmp (argv [i], "--shell") == 0) {
             want_shell = true;
         } else {

@@ -25,7 +25,7 @@
 #include <stdio.h>
 #include <math.h> /* 2.6.5: sqrt/fabs/fmax on the hull spawn path */
 #include <float.h> /* 2.6.5: FLT_MAX in the hull-hull support scan */
-#include <alloca.h>
+#include <string.h> /* opt-in pool/buckling policy env parsing */
 /* =====================================================================
  * PERSISTENT DETERMINISTIC THREAD POOL
  *
@@ -54,9 +54,15 @@ static pthread_cond_t s_pool_work_cond = PTHREAD_COND_INITIALIZER;
 static pthread_cond_t s_pool_done_cond = PTHREAD_COND_INITIALIZER;
 static volatile int s_pool_tasks_total = 0;
 static volatile int s_pool_tasks_done = 0;
+/* Opt-in grain policy. Shipped behavior stays one index per claim; setting
+ * MPE_POOL_CHUNKED=1 publishes one contiguous chunk per worker instead.
+ * Tasks/total always count CHUNKS when chunking is active (never raw items),
+ * otherwise workers drain the queue before their chunk executes. */
+static int s_pool_chunked = 0;
+static int s_pool_chunk_size = 1;
 /* _Atomic for the C11-fallback path (MPE_PLATFORM atomic macros);
  * the GNU path treats it identically. */
-static _Atomic int s_pool_tasks_remaining = 0;
+static MPE_ATOMIC_TYPE(int) s_pool_tasks_remaining = 0;
 static volatile int s_pool_shutdown = 0;
 typedef void (*mpe_pool_func_t)(void *data, int start, int end);
 static mpe_pool_func_t s_pool_func = NULL;
@@ -96,8 +102,8 @@ static void *s_pool_worker (void *arg) {
         }
         mpe_pool_func_t func = s_pool_func;
         void *data = s_pool_data;
-        int cs = s_pool_start + my_idx;
-        int ce = cs + 1;
+        int cs = s_pool_start + my_idx * s_pool_chunk_size;
+        int ce = cs + s_pool_chunk_size;
         if (ce > s_pool_end) { ce = s_pool_end; }
         pthread_mutex_unlock (&s_pool_lock);
         if (cs < ce && func) {
@@ -110,6 +116,50 @@ static void *s_pool_worker (void *arg) {
             pthread_mutex_unlock (&s_pool_lock);
         }
     } return NULL;
+}
+/* Pure grain planner; exported so regressions can pin the exact task count
+ * without depending on ambient thread state or actually spawning workers. */
+int mpe_pool_chunk_plan (int n, int threads, int chunked, int *chunk_size, int *tasks) {
+    if (chunk_size) { *chunk_size = 1; }
+    if (tasks) { *tasks = 0; }
+    if ((n <= 0) || (threads <= 0)) { return 0; }
+    if (threads <= 1) {
+        if (chunk_size) { *chunk_size = n; }
+        if (tasks) { *tasks = 1; }
+        return 1;
+    }
+    if (chunked) {
+        int chunk = (n + threads - 1) / threads;
+        if (chunk < 1) { chunk = 1; }
+        int nchunks = (n + chunk - 1) / chunk;
+        if (chunk_size) { *chunk_size = chunk; }
+        if (tasks) { *tasks = nchunks; }
+        return 1;
+    }
+    if (tasks) { *tasks = n; }
+    return 1;
+}
+/* Compare penetration across TICKS (after split correction), never inside
+ * velocity sweeps where geometry has not moved. A stalled trace retires the
+ * extra sweeps after max_stall attempts; new progress re-arms them. */
+int mpe_buckling_guard_should_run (bool policy, bool any_awake, float worst_pen, float slop,
+                                   float *last_worst, int *stall_ticks, int max_stall) {
+    if (!policy) { return 1; }
+    if (!last_worst || !stall_ticks) { return 0; }
+    if (max_stall < 1) { max_stall = 1; }
+    if (!any_awake || !isfinite (worst_pen) || (worst_pen <= slop)) {
+        *last_worst = isfinite (worst_pen) ? worst_pen : 0.0f;
+        *stall_ticks = 0;
+        return 0;
+    }
+    float improvement = *last_worst - worst_pen;
+    if ((*last_worst <= 0.0f) || (improvement > 1.0e-4f)) {
+        *last_worst = worst_pen;
+        *stall_ticks = 0;
+        return 1;
+    }
+    (*stall_ticks)++;
+    return *stall_ticks < max_stall;
 }
 static int mpe_thread_count (void) {
     const char *env = getenv ("MPE_THREADS");
@@ -132,6 +182,10 @@ static void mpe_pool_init (void) {
     pthread_mutex_lock (&s_pool_lock);
     if (s_pool_threads > 0) { pthread_mutex_unlock (&s_pool_lock); return; }
     s_pool_threads = mpe_thread_count ();
+    {
+        const char *chunked = getenv ("MPE_POOL_CHUNKED");
+        s_pool_chunked = (chunked && (strcmp (chunked, "1") == 0)) ? 1 : 0;
+    }
     if (s_pool_threads <= 1) { pthread_mutex_unlock (&s_pool_lock); return; }
     s_pool_shutdown = 0;
     s_pool_tasks_total = 0;
@@ -169,11 +223,17 @@ static void mpe_pool_parallel_for (int start, int end, mpe_pool_func_t func, voi
     s_pool_data = data;
     s_pool_start = start;
     s_pool_end = end;
-    /* Total units (claimed under the lock). Remaining units (decremented
-     * on completion — main thread waits for this to reach zero). */
-    s_pool_tasks_total = n;
-    s_pool_tasks_done = 0;
-    MPE_ATOMIC_STORE_n (&s_pool_tasks_remaining, n, MPE_ATOMIC_RELEASE);
+    /* Publish chunks, never items: a chunk must be wholly claimed before a
+     * worker can execute it, or the completion counter reaches zero early. */
+    {
+        int chunk = 1;
+        int ntasks = n;
+        mpe_pool_chunk_plan (n, threads, s_pool_chunked, &chunk, &ntasks);
+        s_pool_chunk_size = chunk;
+        s_pool_tasks_total = ntasks;
+        s_pool_tasks_done = 0;
+        MPE_ATOMIC_STORE_n (&s_pool_tasks_remaining, ntasks, MPE_ATOMIC_RELEASE);
+    }
     pthread_cond_broadcast (&s_pool_work_cond);
     while (MPE_ATOMIC_LOAD_n (&s_pool_tasks_remaining, MPE_ATOMIC_ACQUIRE) > 0) {
         pthread_cond_wait (&s_pool_done_cond, &s_pool_lock);
@@ -225,13 +285,14 @@ typedef struct {
     float dt;
     int iter;
     bool friction_only;
+    const mpe_config_t *cfg; /* per-tick snapshot; never re-read live g_cfg */
 } mpe_island_task_t;
 static void mpe_solve_island_range (void *data, int start, int end) {
     mpe_island_task_t *tasks = (mpe_island_task_t *) data;
     for (int i = start; i < end; i++) {
         mpe_island_task_t *t = &tasks [i];
         physics_world *w = t -> world;
-        const mpe_config_t *cfg = mpe_world_cfg (w);
+        const mpe_config_t *cfg = t -> cfg;
         for (int mi = 0; mi < t -> manifold_count; mi++) {
             int m = t -> manifold_indices [mi];
             if (!w -> manifold_awake [m]) { continue; }
@@ -263,27 +324,42 @@ static void mpe_parallel_solve_sweep (physics_world *world, int manifold_count, 
             mpe_step_resolve (world, &world -> manifolds [m], dt, friction_only, iter + 1, cfg);
         } return;
     }
-    /* Assign each manifold to its island (via body A). */
-    int *manifold_island = (int *) alloca ((size_t) manifold_count * sizeof (int));
+    /* Assign each manifold to its island (via body A). Heap-allocate the
+     * per-solve workspaces; alloca was unbounded on manifold/island count. */
+    int *manifold_island = (int *) malloc ((size_t) manifold_count * sizeof (int));
+    int *isl_manifold_count = (int *) malloc ((size_t) island_total * sizeof (int));
+    int *isl_manifold_off = (int *) malloc ((size_t) (island_total + 1) * sizeof (int));
+    int *isl_manifold_idx = (int *) malloc ((size_t) manifold_count * sizeof (int));
+    int *isl_cursor = (int *) malloc ((size_t) island_total * sizeof (int));
+    if (!manifold_island || !isl_manifold_count || !isl_manifold_off || !isl_manifold_idx || !isl_cursor) {
+        free (manifold_island);
+        free (isl_manifold_count);
+        free (isl_manifold_off);
+        free (isl_manifold_idx);
+        free (isl_cursor);
+        for (int o = 0; o < manifold_count; o++) {
+            int m = world -> manifold_order [o];
+            if (!world -> manifold_awake [m]) { continue; }
+            mpe_step_resolve (world, &world -> manifolds [m], dt, friction_only, iter, cfg);
+            mpe_step_resolve (world, &world -> manifolds [m], dt, friction_only, iter + 1, cfg);
+        }
+        return;
+    }
     for (int m = 0; m < manifold_count; m++) {
         rigidbody *ma = world -> manifolds [m].object_a;
         int isl = islands_body_island (world, ma);
         manifold_island [m] = (isl < 0) ? -1 : isl;
     }
     /* Count manifolds per island. */
-    int *isl_manifold_count = (int *) alloca ((size_t) island_total * sizeof (int));
     memset (isl_manifold_count, 0, (size_t) island_total * sizeof (int));
     for (int m = 0; m < manifold_count; m++) {
         int isl = manifold_island [m];
         if (isl >= 0) { isl_manifold_count [isl]++; }
     }
     /* Build offset table (prefix sum) for scatter. */
-    int *isl_manifold_off = (int *) alloca ((size_t) (island_total + 1) * sizeof (int));
     isl_manifold_off [0] = 0;
     for (int i = 0; i < island_total; i++) { isl_manifold_off [i + 1] = isl_manifold_off [i] + isl_manifold_count [i]; }
     /* Scatter manifold indices into per-island buckets, preserving sort order. */
-    int *isl_manifold_idx = (int *) alloca ((size_t) manifold_count * sizeof (int));
-    int *isl_cursor = (int *) alloca ((size_t) island_total * sizeof (int));
     memcpy (isl_cursor, isl_manifold_off, (size_t) island_total * sizeof (int));
     for (int o = 0; o < manifold_count; o++) {
         int m = world -> manifold_order [o];
@@ -311,13 +387,21 @@ static void mpe_parallel_solve_sweep (physics_world *world, int manifold_count, 
         tasks [num_active].dt = dt;
         tasks [num_active].iter = iter;
         tasks [num_active].friction_only = friction_only;
+        tasks [num_active].cfg = cfg;
         num_active++;
         if (num_active == MPE_MAX_POOL_THREADS) {
             mpe_pool_parallel_for (0, num_active, mpe_solve_island_range, tasks);
             num_active = 0;
         }
     }
-    if (num_active == 0) { return; }
+    if (num_active == 0) {
+        free (manifold_island);
+        free (isl_manifold_count);
+        free (isl_manifold_off);
+        free (isl_manifold_idx);
+        free (isl_cursor);
+        return;
+    }
     if (num_active == 1) {
         /* Single island - solve serially. friction_only is passed through:
          * the old hardcoded `false` ran full normal solves on this path
@@ -326,11 +410,22 @@ static void mpe_parallel_solve_sweep (physics_world *world, int manifold_count, 
         for (int k = 0; k < tasks [0].manifold_count; k++) {
             int m = tasks [0].manifold_indices [k];
             if (!world -> manifold_awake [m]) { continue; }
-            mpe_step_resolve (world, &world -> manifolds [m], dt, friction_only, iter, mpe_world_cfg (world));
-            mpe_step_resolve (world, &world -> manifolds [m], dt, friction_only, iter + 1, mpe_world_cfg (world));
-        } return;
+            mpe_step_resolve (world, &world -> manifolds [m], dt, friction_only, iter, cfg);
+            mpe_step_resolve (world, &world -> manifolds [m], dt, friction_only, iter + 1, cfg);
+        }
+        free (manifold_island);
+        free (isl_manifold_count);
+        free (isl_manifold_off);
+        free (isl_manifold_idx);
+        free (isl_cursor);
+        return;
     }
     mpe_pool_parallel_for (0, num_active, mpe_solve_island_range, tasks);
+    free (manifold_island);
+    free (isl_manifold_count);
+    free (isl_manifold_off);
+    free (isl_manifold_idx);
+    free (isl_cursor);
 }
 /* Parallel per-body integration (same disjoint-write pattern as sanitize). */
 typedef struct {
@@ -442,10 +537,11 @@ static void mpe_parallel_ccd_sweep (physics_world *world, float dt, const mpe_co
  * contact flags, and inverse inertia are body-owned and may be shared by
  * several pairs. */
 static void physics_world_prepare_detected_pair (physics_world *world, int index_a, int index_b,
-                                                  float dt, collision_data *source,
-                                                  collision_data *manifold) {
+                                                  float dt, const mpe_config_t *cfg,
+                                                  collision_data *source, collision_data *manifold) {
     if (!world || !source || !manifold || index_a < 0 || index_a >= world->body_count ||
         index_b < 0 || index_b >= world->body_count) return;
+    if (!cfg) { cfg = mpe_world_cfg (world); }
     rigidbody *body_a = &world->bodies[index_a];
     rigidbody *body_b = &world->bodies[index_b];
     bool a_was_sleeping = body_a->is_sleeping;
@@ -460,7 +556,6 @@ static void physics_world_prepare_detected_pair (physics_world *world, int index
                                                       body_b->object_id, edge_part_b);
         if (a_was_sleeping && !body_b->static_state && new_edge) rigidbody_wake (body_a);
         if (b_was_sleeping && !body_a->static_state && new_edge) rigidbody_wake (body_b);
-        const mpe_config_t *cfg = mpe_world_cfg (world);
         float wake_lin_sq = cfg->sleep.wake_linear_thresh_sq;
         float wake_ang_sq = cfg->sleep.wake_angular_thresh_sq;
         bool a_fast = !a_was_sleeping &&
@@ -548,6 +643,10 @@ static int physics_world_ensure_manifold_capacity (physics_world *world, int nee
     }
     return 0;
 }
+/* Forward declaration: the serial fallback below needs the snapshot-aware
+ * entry whose canonical definition sits with the stage dispatch helpers. */
+static void physics_world_process_pair_cfg (physics_world *world, int index_a, int index_b, float dt,
+                                             int *manifold_count_ptr, const mpe_config_t *cfg);
 static int mpe_parallel_narrowphase (physics_world *world, int pair_count, int slot_count, float dt,
                                      const mpe_config_t *cfg) {
     if ((pair_count <= 0) || (slot_count <= 0) || (!world) || (!world -> pair_buffer) || (!world -> manifolds) ||
@@ -571,14 +670,37 @@ static int mpe_parallel_narrowphase (physics_world *world, int pair_count, int s
             rigidbody *body_a = &world -> bodies [index_a];
             rigidbody *body_b = &world -> bodies [index_b];
             if ((body_a -> is_sleeping) && (body_b -> is_sleeping)) { continue; }
-            physics_world_process_pair (world, index_a, index_b, dt, &manifold_count);
+            physics_world_process_pair_cfg (world, index_a, index_b, dt, &manifold_count, cfg);
         }
-        /* The serial compactor fills [0, k); the caller zeroed every slot
-         * up to slot_count, so slots [k, slot_count) stay empty and are
-         * awake-skipped exactly like non-collided parallel slots. A
-         * composite pair may append more manifolds than the pair count, so
-         * return the larger of the compacted count and the zeroed span. */
-        return (manifold_count > slot_count) ? manifold_count : slot_count;
+        /* Return only real manifolds. The old max(compacted, slot_count)
+         * reported non-colliding pair slots as contacts, inflating every
+         * downstream solve/sort/cache/telemetry scan. */
+        return manifold_count;
+    }
+    bool has_composite = false;
+    for (int p = 0; p < pair_count && !has_composite; p++) {
+        int ia = world->pair_buffer[p].object_index_a;
+        int ib = world->pair_buffer[p].object_index_b;
+        if ((ia < 0) || (ia >= world->body_count) || (ib < 0) || (ib >= world->body_count)) continue;
+        rigidbody *body_a = &world->bodies[ia];
+        rigidbody *body_b = &world->bodies[ib];
+        if ((body_a->type == object_composite) || (body_b->type == object_composite)) has_composite = true;
+    }
+    if (has_composite) {
+        /* Composite expansion is order-sensitive; keep deterministic pair order
+         * by using the serial path. */
+        int manifold_count = 0;
+        for (int p = 0; p < pair_count; p++) {
+            int index_a = world->pair_buffer[p].object_index_a;
+            int index_b = world->pair_buffer[p].object_index_b;
+            if ((index_a < 0) || (index_a >= world->body_count) ||
+                (index_b < 0) || (index_b >= world->body_count)) continue;
+            rigidbody *body_a = &world->bodies[index_a];
+            rigidbody *body_b = &world->bodies[index_b];
+            if ((body_a->is_sleeping) && (body_b->is_sleeping)) continue;
+            physics_world_process_pair_cfg (world, index_a, index_b, dt, &manifold_count, cfg);
+        }
+        return manifold_count;
     }
     mpe_narrowphase_slice_t slice;
     slice.world = world;
@@ -591,25 +713,22 @@ static int mpe_parallel_narrowphase (physics_world *world, int pair_count, int s
         int ib = world->pair_buffer[p].object_index_b;
         if (ia < 0 || ia >= world->body_count || ib < 0 || ib >= world->body_count) continue;
         collision_data source = world->manifolds[p];
-        physics_world_prepare_detected_pair (world, ia, ib, dt, &source, &world->manifolds[p]);
+        physics_world_prepare_detected_pair (world, ia, ib, dt, cfg, &source, &world->manifolds[p]);
     }
-    /* Composite part-pair expansion: serial because each pair may append
-     * several manifolds. Slots [pair_count, total) are the expansion tail;
-     * physics_world_process_pair grows the arrays on demand and counts any
-     * overflow pair. Primitive pairs already prepared above are untouched. */
-    int total_manifolds = slot_count;
+    int compact_count = 0;
     for (int p = 0; p < pair_count; p++) {
-        int ia = world->pair_buffer[p].object_index_a;
-        int ib = world->pair_buffer[p].object_index_b;
-        if ((ia < 0) || (ia >= world->body_count) || (ib < 0) || (ib >= world->body_count)) { continue; }
-        rigidbody *body_a = &world->bodies[ia];
-        rigidbody *body_b = &world->bodies[ib];
-        if ((body_a->type != object_composite) && (body_b->type != object_composite)) { continue; }
-        if (world->pair_skipped[p]) { continue; }
-        physics_world_process_pair (world, ia, ib, dt, &total_manifolds);
-        world->pair_skipped[p] = 0;
+        if ((!world->manifold_awake[p]) || (world->manifolds[p].contact_count <= 0)) {
+            world->manifold_awake[p] = 0;
+            continue;
+        }
+        collision_data m = world->manifolds[p];
+        unsigned char awake = world->manifold_awake[p];
+        world->manifold_awake[p] = 0;
+        if (compact_count != p) { world->manifolds[compact_count] = m; }
+        world->manifold_awake[compact_count] = awake;
+        compact_count++;
     }
-    return total_manifolds;
+    return compact_count;
 }
 /* Canonical spring pass is weakly linked so spring-less headless test
  * binaries (which omit physics/spring_joint.c for its GL dependency)
@@ -726,12 +845,10 @@ void physics_world_detach_module_everywhere (const char *name) {
 /* Helper: malloc-or-NULL (leaves member NULL on failure; users degrade
  * gracefully — add fns reject NULL bodies, pairing returns 0, solves skip).
  * Worlds that fail init are safely unusable, never crash-prone. */
-static void physics_world_free_ptr (void **slot) {
-    if (slot && *slot) {
-        free (*slot);
-        *slot = NULL;
-    }
-}
+/* Typed call sites must not cast `T **` to `void **`.  Keep this a macro:
+ * reading/writing a T* through a void* object would violate C aliasing.
+ * Accept any object-pointer slot, free its current value, and clear it. */
+#define physics_world_free_ptr(slot_)                                          do {                                                                           if ((slot_) != NULL) {                                                         void *slot_value_ = *(slot_);                                              free (slot_value_);                                                        *(slot_) = NULL;                                                       }                                                                      } while (0)
 void physics_world_init (physics_world *world) {
     if (!world) { return; }
     /* MPE_FTC_076a (upheld DESPOT-2026-09-26, amended DESPOT-2026-10-07 P1-2):
@@ -830,9 +947,9 @@ void physics_world_init (physics_world *world) {
         world -> id_cache_vals = (int *) malloc ((size_t) world -> id_cache_size * sizeof (int));
         world -> id_cache_valid = (unsigned char *) calloc ((size_t) world -> id_cache_size, sizeof (unsigned char));
         if (!world -> id_cache_keys || !world -> id_cache_vals || !world -> id_cache_valid) {
-            physics_world_free_ptr ((void **) &world -> id_cache_keys);
-            physics_world_free_ptr ((void **) &world -> id_cache_vals);
-            physics_world_free_ptr ((void **) &world -> id_cache_valid);
+            physics_world_free_ptr (&world -> id_cache_keys);
+            physics_world_free_ptr (&world -> id_cache_vals);
+            physics_world_free_ptr (&world -> id_cache_valid);
             world -> id_cache_size = 0;
         } world -> id_cache_revision = 0;
     } world -> body_count = 0;
@@ -866,39 +983,39 @@ void physics_world_cleanup (physics_world *world) {
     world -> solver_state = NULL;
     live_world_remove (world);
     world -> tick_module_count = 0;
-    physics_world_free_ptr ((void **) &world -> bodies);
-    physics_world_free_ptr ((void **) &world -> composite_parts);
+    physics_world_free_ptr (&world -> bodies);
+    physics_world_free_ptr (&world -> composite_parts);
     world -> composite_part_count = 0;
     world -> composite_part_capacity = 0;
     /* MIG WP2.6 2.6.5: hull pools die with the world. */
-    physics_world_free_ptr ((void **) &world -> hull_verts);
+    physics_world_free_ptr (&world -> hull_verts);
     world -> hull_vert_count = 0;
     world -> hull_vert_capacity = 0;
-    physics_world_free_ptr ((void **) &world -> hull_faces);
+    physics_world_free_ptr (&world -> hull_faces);
     world -> hull_face_count = 0;
     world -> hull_face_capacity = 0;
-    physics_world_free_ptr ((void **) &world -> world_contact_cache);
-    physics_world_free_ptr ((void **) &world -> contact_hash_head);
+    physics_world_free_ptr (&world -> world_contact_cache);
+    physics_world_free_ptr (&world -> contact_hash_head);
     broadphase_cleanup (world); /* frees the node pool; struct freed below */
-    physics_world_free_ptr ((void **) &world -> broadphase);
-    physics_world_free_ptr ((void **) &world -> pair_buffer);
-    physics_world_free_ptr ((void **) &world -> manifolds);
-    physics_world_free_ptr ((void **) &world -> manifold_awake);
-    physics_world_free_ptr ((void **) &world -> manifold_order);
-    physics_world_free_ptr ((void **) &world -> manifold_sort_keys);
-    physics_world_free_ptr ((void **) &world -> pair_skipped);
-    physics_world_free_ptr ((void **) &world -> island_parent);
-    physics_world_free_ptr ((void **) &world -> island_label);
-    physics_world_free_ptr ((void **) &world -> island_awake_flags);
-    physics_world_free_ptr ((void **) &world -> ccd_time_remaining);
-    physics_world_free_ptr ((void **) &world -> ccd_best_tois);
-    physics_world_free_ptr ((void **) &world -> ccd_hit_flags);
-    physics_world_free_ptr ((void **) &world -> has_contact);
-    physics_world_free_ptr ((void **) &world -> tick_v0);
+    physics_world_free_ptr (&world -> broadphase);
+    physics_world_free_ptr (&world -> pair_buffer);
+    physics_world_free_ptr (&world -> manifolds);
+    physics_world_free_ptr (&world -> manifold_awake);
+    physics_world_free_ptr (&world -> manifold_order);
+    physics_world_free_ptr (&world -> manifold_sort_keys);
+    physics_world_free_ptr (&world -> pair_skipped);
+    physics_world_free_ptr (&world -> island_parent);
+    physics_world_free_ptr (&world -> island_label);
+    physics_world_free_ptr (&world -> island_awake_flags);
+    physics_world_free_ptr (&world -> ccd_time_remaining);
+    physics_world_free_ptr (&world -> ccd_best_tois);
+    physics_world_free_ptr (&world -> ccd_hit_flags);
+    physics_world_free_ptr (&world -> has_contact);
+    physics_world_free_ptr (&world -> tick_v0);
     world -> tick_v0_capacity = 0;
-    physics_world_free_ptr ((void **) &world -> id_cache_keys);
-    physics_world_free_ptr ((void **) &world -> id_cache_vals);
-    physics_world_free_ptr ((void **) &world -> id_cache_valid);
+    physics_world_free_ptr (&world -> id_cache_keys);
+    physics_world_free_ptr (&world -> id_cache_vals);
+    physics_world_free_ptr (&world -> id_cache_valid);
     world -> id_cache_size = 0;
     world -> world_contact_cache_count = 0;
     world -> manifold_capacity = 0;
@@ -910,6 +1027,18 @@ void physics_world_set_config (physics_world *world, mpe_config_t *cfg) {
     if (!world)
         return;
     world -> cfg = cfg ? cfg : &g_cfg;
+}
+void physics_world_set_warm_start_compression_policy (physics_world *world, bool enable) {
+    if (world) { world -> warm_start_compression_policy = enable; }
+}
+bool physics_world_get_warm_start_compression_policy (const physics_world *world) {
+    return world ? world -> warm_start_compression_policy : false;
+}
+void physics_world_set_angular_split_policy (physics_world *world, bool enable) {
+    if (world) { world -> angular_split_policy = enable; }
+}
+bool physics_world_get_angular_split_policy (const physics_world *world) {
+    return world ? world -> angular_split_policy : false;
 } /* Pool growers: ×2 up to the compile-time ceilings. Manifold pointers
  * into bodies[] are rebuilt every tick, and caches store ids (never
  * pointers), so relocation during add_* (outside any step) is safe. */
@@ -924,13 +1053,14 @@ int physics_world_grow_bodies (physics_world *world) {
     world -> body_capacity = want;
     return 0;
 }
-/* MIG WP2 2.1/2.2: the P2 cap in force for one world. Default 64, frozen
- * ceiling 64 (configuration can only lower the stored ceiling); a
- * non-positive/garbage config value falls back to the default. */
-static int physics_world_composite_cap (const physics_world *world) {
+/* MIG WP2 2.1/2.2: the P2 cap in force for one world. The config supplies
+ * the runtime default (16 shipped) and may opt up to the hard ceiling 64;
+ * configuration can never raise storage above that ceiling, and a
+ * non-positive/garbage value falls back to the ceiling. */
+int physics_world_composite_cap (const physics_world *world) {
     const mpe_config_t *cfg = mpe_world_cfg (world);
-    int cap = (cfg && cfg -> composite.max_parts > 0) ? cfg -> composite.max_parts : 64;
-    if (cap > 64) { cap = 64; }
+    int cap = (cfg && cfg -> composite.max_parts > 0) ? cfg -> composite.max_parts : mpe_composite_max_parts;
+    if (cap > mpe_composite_max_parts) { cap = mpe_composite_max_parts; }
     return cap;
 }
 /* MIG WP2 2.1: composite part pool grower. Ceiling = mpe_max_bodies * the
@@ -939,7 +1069,7 @@ static int physics_world_composite_cap (const physics_world *world) {
  * indices, never pointers into this array. */
 static int physics_world_grow_composite_parts (physics_world *world) {
     if (!world) { return -1; }
-    const int ceiling = mpe_max_bodies * 64;
+    const int ceiling = mpe_max_bodies * mpe_composite_max_parts;
     if (world -> composite_part_capacity >= ceiling) { return -1; }
     int want = world -> composite_part_capacity > 0 ? world -> composite_part_capacity * 2 : 64;
     if (want > ceiling) { want = ceiling; }
@@ -1343,8 +1473,10 @@ static bool a3_sanitize_plugin_manifold (collision_data *out, const rigidbody *a
  * world pipeline emits ONE manifold per colliding part pair: collision_data
  * carries a single normal, so merging part pairs with different normals
  * into one manifold would solve contacts against the wrong plane.    */
-#define MPE_COMPOSITE_MAX_PARTS 16
-#define MPE_COMPOSITE_MAX_PART_PAIRS (MPE_COMPOSITE_MAX_PARTS * MPE_COMPOSITE_MAX_PARTS)
+/* One floor manifold per touching material part. Sized from the structural
+ * ceiling so an opt-in 64-part body is fully supported; the old local 16
+ * silently counted the tail as manifold overflow. */
+#define MPE_COMPOSITE_FLOOR_BATCH mpe_composite_max_parts
 typedef struct {
     rigidbody a;
     rigidbody b;
@@ -1406,7 +1538,7 @@ static void mpe_composite_ghost_refresh (rigidbody *ghost, const rigidbody *pare
  * decision because a sleeping parent must be awake before its floor
  * manifolds run collision_prepare_solver (effective mass is read there). */
 typedef struct {
-    collision_data manifolds [MPE_COMPOSITE_MAX_PARTS];
+    collision_data manifolds [MPE_COMPOSITE_FLOOR_BATCH];
     int count;
     float deepest;
 } mpe_composite_floor_batch;
@@ -1440,7 +1572,7 @@ static void mpe_composite_floor_detect (physics_world *world, rigidbody *rb, con
             }
         }
         if (part_deepest > batch -> deepest) { batch -> deepest = part_deepest; }
-        if (batch -> count < MPE_COMPOSITE_MAX_PARTS) {
+        if (batch -> count < MPE_COMPOSITE_FLOOR_BATCH) {
             batch -> manifolds [batch -> count++] = part_floor;
         } else {
             world -> manifold_overflow_count++;
@@ -1487,7 +1619,7 @@ static bool mpe_composite_iterate (physics_world *world, rigidbody *a, rigidbody
     int a_count = 1, b_count = 1;
     if (!mpe_composite_side_count (world, a, &a_count) ||
         !mpe_composite_side_count (world, b, &b_count)) { return false; }
-    const mpe_config_t *cfg = mpe_world_cfg (world);
+    const mpe_config_t *cfg = mpe_world_step_cfg (world);
     float margin = cfg -> solver.penetration_slop;
     if ((!(margin >= 0.0f)) || (!isfinite (margin))) { margin = 0.0f; }
     int part_index_a = 0, part_index_b = 0;
@@ -1790,7 +1922,8 @@ static int physics_world_composite_inverse (const math3 *inertia, math3 *inverse
  * EFFECTIVE kg from mig_part_mass (density mode already converted by the
  * same exact formulas mig_compose used), so the pool never stores a
  * density where a mass belongs. */
-static void physics_world_composite_part_from_mig (composite_part *dst, const mig_part *src, int part_index,
+static void physics_world_composite_part_from_mig (composite_part *dst, const mig_part *src,
+                                                   const mig_part_surface *surface, int part_index,
                                                    const mpe_config_t *cfg) {
     *dst = (composite_part) {0};
     dst -> local_position = src -> position;
@@ -1832,6 +1965,29 @@ static void physics_world_composite_part_from_mig (composite_part *dst, const mi
         dst -> friction_static = cfg -> body_defaults.sphere_fric_s;
         dst -> friction_kinetic = cfg -> body_defaults.sphere_fric_k;
         dst -> restitution = cfg -> body_defaults.sphere_restitution;
+    }
+    if (!surface) { return; }
+    /* Authored material overrides the per-type defaults. The spec/CAD
+     * doors validate their own authoring, but add_composite is public: a
+     * hostile record with NaN or out-of-range values falls back to the
+     * defaults instead of poisoning the solver. */
+    if (surface -> has_material &&
+        isfinite (surface -> friction_static) && (surface -> friction_static >= 0.0f) &&
+        isfinite (surface -> friction_kinetic) && (surface -> friction_kinetic >= 0.0f) &&
+        isfinite (surface -> restitution) && (surface -> restitution >= 0.0f) &&
+        (surface -> restitution <= 1.0f)) {
+        dst -> friction_static = surface -> friction_static;
+        dst -> friction_kinetic = surface -> friction_kinetic;
+        dst -> restitution = surface -> restitution;
+    }
+    /* Authored per-part colour, same defensive range (the renderer works
+     * in [0,1]; a bad value falls back to the body colour). */
+    if (surface -> has_colour &&
+        isfinite (surface -> colour.x) && (surface -> colour.x >= 0.0f) && (surface -> colour.x <= 1.0f) &&
+        isfinite (surface -> colour.y) && (surface -> colour.y >= 0.0f) && (surface -> colour.y <= 1.0f) &&
+        isfinite (surface -> colour.z) && (surface -> colour.z >= 0.0f) && (surface -> colour.z <= 1.0f)) {
+        dst -> has_colour = 1;
+        dst -> colour = surface -> colour;
     }
 }
 /* ---- MIG WP2.6 2.6.5: hull mesh pools + hull bodies ----
@@ -1894,6 +2050,67 @@ static void physics_world_hull_verts_retreat (physics_world *world, int count) {
      * (no body references it yet), so dropping the tail restores the
      * pool exactly. */
     if (world && (count > 0) && (world -> hull_vert_count >= count)) { world -> hull_vert_count -= count; }
+}
+/* Catalog kind <-> terminal token. The terminal (touch/find/cat) and the
+ * audit suite share these two pure mappings so a new kind cannot be
+ * spawnable but unnameable (or vice versa). */
+const char *mpe_hull_kind_name (mpe_hull_shape_kind kind) {
+    switch (kind) {
+        case mpe_hull_shape_prism:      return "prism";
+        case mpe_hull_shape_pyr4:       return "pyr4";
+        case mpe_hull_shape_pyr3:       return "pyr3";
+        case mpe_hull_shape_icosa:      return "icosa";
+        case mpe_hull_shape_ellipsoid:  return "ell";
+        default:                        return NULL;
+    }
+}
+int mpe_hull_kind_from_name (const char *token) {
+    if (!token) { return -1; }
+    for (int k = (int) mpe_hull_shape_prism; k <= (int) mpe_hull_shape_ellipsoid; k++) {
+        const char *name = mpe_hull_kind_name ((mpe_hull_shape_kind) k);
+        if (name && (strcmp (token, name) == 0)) { return k; }
+    }
+    return -1;
+}
+const char *mpe_object_type_name (const rigidbody *rigid_body, int compact) {
+    if (!rigid_body) { return "?"; }
+    switch (rigid_body -> type) {
+        case object_sphere:    return compact ? "sph" : "sphere";
+        case object_cube:      return "cube";
+        case object_cylinder:  return compact ? "cyl" : "cylinder";
+        /* Legacy compact terminal labels fall through to "cube" for these
+         * types; keep that historical quirk outside hull parity. */
+        case object_custom:    return compact ? "cube" : "custom";
+        case object_composite: return compact ? "cube" : "composite";
+        case object_hull: {
+            const char *kind = mpe_hull_kind_name ((mpe_hull_shape_kind) rigid_body -> hull_kind);
+            return kind ? kind : "hull";
+        }
+        default:               return compact ? "?" : "unknown";
+    }
+}
+const char *mpe_object_type_code (const rigidbody *rigid_body) {
+    if (!rigid_body) { return "???"; }
+    switch (rigid_body -> type) {
+        case object_sphere:    return "SPH";
+        case object_cube:      return "CUB";
+        case object_cylinder:  return "CYL";
+        case object_custom:    return "CST";
+        case object_composite: return "CMP";
+        case object_hull: {
+            const char *kind = mpe_hull_kind_name ((mpe_hull_shape_kind) rigid_body -> hull_kind);
+            if (!kind) { return "HUL"; }
+            if (strcmp (kind, "pyr4") == 0) { return "PY4"; }
+            if (strcmp (kind, "pyr3") == 0) { return "PY3"; }
+            switch (kind [0]) {
+                case 'p': return "PRI";
+                case 'i': return "ICO";
+                case 'e': return "ELL";
+                default:  return "HUL";
+            }
+        }
+        default:               return "???";
+    }
 }
 int physics_world_add_hull (physics_world *world, mpe_hull_shape_kind kind,
                             double s, double h, float mass, vector3 position) {
@@ -2138,12 +2355,12 @@ bool physics_world_hull_floor_detect (physics_world *world, rigidbody *hull,
                                       float plane_y, collision_data *out) {
     if ((!world) || (!hull) || (!out) || (!world -> bodies)) { return false; }
     if (hull -> type != object_hull) { return false; }
-    if (!mpe_world_cfg (world) -> composite.hull) {
+    if (!mpe_world_step_cfg (world) -> composite.hull) {
         world -> hull_flag_skips++;
         return false;
     }
     if (!mpe_hull_slice_ok (world, hull)) { return false; }
-    const mpe_config_t *cfg = mpe_world_cfg (world);
+    const mpe_config_t *cfg = mpe_world_step_cfg (world);
     const vector4 q = hull -> orientation;
     vector3 candidate_positions [MIG_HULL_MAX_VERTS];
     float candidate_penetrations [MIG_HULL_MAX_VERTS];
@@ -2210,7 +2427,7 @@ bool mpe_hull_collide_sphere (rigidbody *hull, rigidbody *sphere, void *out_p, m
     collision_data *out = (collision_data *) out_p;
     if ((!hull) || (!sphere) || (!out) || (!world)) { return false; }
     if ((hull -> type != object_hull) || (sphere -> type != object_sphere)) { return false; }
-    if (!mpe_world_cfg (world) -> composite.hull) { world -> hull_flag_skips++; return false; }
+    if (!mpe_world_step_cfg (world) -> composite.hull) { world -> hull_flag_skips++; return false; }
     if (!mpe_hull_slice_ok (world, hull)) { return false; }
     if (!isfinite (sphere -> radius) || sphere -> radius <= 0.0f) { return false; }
     /* Sphere centre in the hull's COM-local frame (conjugate rotation;
@@ -2259,7 +2476,7 @@ bool mpe_hull_collide_cube (rigidbody *hull, rigidbody *cube, void *out_p, mpe_w
     collision_data *out = (collision_data *) out_p;
     if ((!hull) || (!cube) || (!out) || (!world)) { return false; }
     if ((hull -> type != object_hull) || (cube -> type != object_cube)) { return false; }
-    if (!mpe_world_cfg (world) -> composite.hull) { world -> hull_flag_skips++; return false; }
+    if (!mpe_world_step_cfg (world) -> composite.hull) { world -> hull_flag_skips++; return false; }
     if (!mpe_hull_slice_ok (world, hull)) { return false; }
     const vector3 he = cube -> half_extensions;
     if ((!isfinite (he.x)) || (!isfinite (he.y)) || (!isfinite (he.z))) { return false; }
@@ -2337,11 +2554,122 @@ bool mpe_hull_collide_cube (rigidbody *hull, rigidbody *cube, void *out_p, mpe_w
     cp -> penetration = depth;
     return true;
 }
+/* Finite-cylinder SAT proxy: a closed convex 16-gon prism in the cylinder's
+ * COM frame (axle = local X). No trig in engine coordinates — this is a
+ * contact-only convex stand-in, built from the shared deterministic
+ * sin/cos used by the rotor integrator. 32 vertices / 60 triangles fit the
+ * pure-data hull SAT contract exactly (triangles, outward winding). */
+#define MPE_HULL_CYL_SEGS 16
+#define MPE_HULL_CYL_VERTS (2 * MPE_HULL_CYL_SEGS)
+#define MPE_HULL_CYL_FACES (4 * MPE_HULL_CYL_SEGS - 4)
+static void mpe_cylinder_sat_proxy (const rigidbody *cyl, mig_hull_point *verts, int *faces) {
+    const double half = (double) cyl -> cylinder_half_length;
+    const double radius = (double) cyl -> radius;
+    const double tau = 6.28318530717958647692;
+    for (int i = 0; i < MPE_HULL_CYL_SEGS; i++) {
+        const double angle = tau * (double) i / (double) MPE_HULL_CYL_SEGS;
+        const double y = radius * det_cos (angle);
+        const double z = radius * det_sin (angle);
+        verts [i].x = half; verts [i].y = y; verts [i].z = z;
+        verts [MPE_HULL_CYL_SEGS + i].x = -half;
+        verts [MPE_HULL_CYL_SEGS + i].y = y;
+        verts [MPE_HULL_CYL_SEGS + i].z = z;
+    }
+    int k = 0;
+    for (int i = 0; i < MPE_HULL_CYL_SEGS; i++) {
+        const int n = (i + 1) % MPE_HULL_CYL_SEGS;
+        /* Side quad [front_i, back_i, back_n, front_n] wound outward. */
+        faces [k++] = i; faces [k++] = MPE_HULL_CYL_SEGS + i; faces [k++] = MPE_HULL_CYL_SEGS + n;
+        faces [k++] = i; faces [k++] = MPE_HULL_CYL_SEGS + n; faces [k++] = n;
+    }
+    for (int i = 1; i < MPE_HULL_CYL_SEGS - 1; i++) {
+        faces [k++] = 0; faces [k++] = i; faces [k++] = i + 1; /* +X cap */
+        faces [k++] = MPE_HULL_CYL_SEGS; faces [k++] = MPE_HULL_CYL_SEGS + i + 1;
+        faces [k++] = MPE_HULL_CYL_SEGS + i; /* -X cap */
+    }
+}
+bool mpe_hull_collide_cylinder (rigidbody *hull, rigidbody *cylinder, void *out_p, mpe_world_t *world) {
+    collision_data *out = (collision_data *) out_p;
+    if ((!hull) || (!cylinder) || (!out) || (!world)) { return false; }
+    if ((hull -> type != object_hull) || (cylinder -> type != object_cylinder)) { return false; }
+    if (!mpe_world_step_cfg (world) -> composite.hull) { world -> hull_flag_skips++; return false; }
+    if (!mpe_hull_slice_ok (world, hull)) { return false; }
+    if ((!isfinite (cylinder -> radius)) || (cylinder -> radius <= 0.0f) ||
+        (!isfinite (cylinder -> cylinder_half_length)) || (cylinder -> cylinder_half_length <= 0.0f)) { return false; }
+
+    mig_hull_point cyl_verts [MPE_HULL_CYL_VERTS];
+    int cyl_faces [MPE_HULL_CYL_FACES * 3];
+    mpe_cylinder_sat_proxy (cylinder, cyl_verts, cyl_faces);
+    const vector4 qh = hull -> orientation;
+    const vector4 qh_conj = {qh.w, -qh.x, -qh.y, -qh.z};
+    const vector4 qc = cylinder -> orientation;
+    const vector4 qc_conj = {qc.w, -qc.x, -qc.y, -qc.z};
+
+    mig_hull_sat_result r;
+    mig_hull_err e;
+    if (hull -> hull_analytic) {
+        /* Ellipsoid is the reference A at its own origin; pose the cylinder
+         * proxy in the ellipsoid's COM-local frame. Axis comes back FROM the
+         * hull TOWARD the cylinder, as every hull handler promises. */
+        double semi [3];
+        mpe_hull_semi3 (hull, semi);
+        mig_hull_point local [MPE_HULL_CYL_VERTS];
+        for (int i = 0; i < MPE_HULL_CYL_VERTS; i++) {
+            vector3 p = vector4_rotate_to_vector3 (qc, (vector3) {(float) cyl_verts [i].x,
+                                                                   (float) cyl_verts [i].y,
+                                                                   (float) cyl_verts [i].z});
+            p = simd_add (p, cylinder -> position);
+            p = simd_sub (p, hull -> position);
+            p = vector4_rotate_to_vector3 (qh_conj, p);
+            if ((!isfinite (p.x)) || (!isfinite (p.y)) || (!isfinite (p.z))) { return false; }
+            local [i].x = (double) p.x; local [i].y = (double) p.y; local [i].z = (double) p.z;
+        }
+        e = mig_hull_sat_ellipsoid_mesh (semi, local, MPE_HULL_CYL_VERTS,
+                                         cyl_faces, MPE_HULL_CYL_FACES, &r);
+    } else {
+        /* Mesh hull vertices into the cylinder's COM frame; there the prism
+         * proxy is axis-aligned, so the 2.6.4 hull-hull SAT applies. */
+        mig_hull_point local [MIG_HULL_MAX_VERTS];
+        for (int i = 0; i < hull -> hull_vert_count; i++) {
+            const mig_hull_point *v = &world -> hull_verts [hull -> hull_vert_base + i];
+            vector3 p = vector4_rotate_to_vector3 (qh, (vector3) {(float) v -> x, (float) v -> y, (float) v -> z});
+            p = simd_add (p, hull -> position);
+            p = simd_sub (p, cylinder -> position);
+            p = vector4_rotate_to_vector3 (qc_conj, p);
+            if ((!isfinite (p.x)) || (!isfinite (p.y)) || (!isfinite (p.z))) { return false; }
+            local [i].x = (double) p.x; local [i].y = (double) p.y; local [i].z = (double) p.z;
+        }
+        e = mig_hull_sat_hull_hull (&world -> hull_verts [hull -> hull_vert_base], hull -> hull_vert_count,
+                                    &world -> hull_faces [hull -> hull_face_base], hull -> hull_face_count,
+                                    local, MPE_HULL_CYL_VERTS, cyl_faces, MPE_HULL_CYL_FACES, &r);
+    }
+    if (e != mig_hull_ok) { return false; }
+    if (!r.overlap) { return false; }
+    /* r.axis is in the reference frame used above (hull-local for analytic,
+     * cylinder-local for mesh hulls); both rotate to the same world normal. */
+    const vector3 n_local = {(float) r.axis [0], (float) r.axis [1], (float) r.axis [2]};
+    const vector3 n = vector4_rotate_to_vector3 (hull -> hull_analytic ? qh : qc, n_local);
+    if ((!isfinite (n.x)) || (!isfinite (n.y)) || (!isfinite (n.z))) { return false; }
+    float depth = (float) r.depth;
+    if (depth < 0.0f) { depth = 0.0f; }
+    out -> object_a = hull;
+    out -> object_b = cylinder;
+    out -> normal_vector = n;
+    out -> contact_count = 1;
+    contact_point_data *cp = &out -> contacts [0];
+    /* Cylinder support on the hull side: exact for the finite solid (not
+     * the prism proxy), so the point stays on the analytic axle/cap/rim. */
+    const float cross = sqrtf (n.y * n.y + n.z * n.z);
+    const float support = cylinder -> cylinder_half_length * fabsf (n.x) + cylinder -> radius * cross;
+    cp -> position = simd_sub (cylinder -> position, simd_scale (n, support));
+    cp -> penetration = depth;
+    return true;
+}
 bool mpe_hull_collide_hull (rigidbody *a, rigidbody *b, void *out_p, mpe_world_t *world) {
     collision_data *out = (collision_data *) out_p;
     if ((!a) || (!b) || (!out) || (!world)) { return false; }
     if ((a -> type != object_hull) || (b -> type != object_hull)) { return false; }
-    if (!mpe_world_cfg (world) -> composite.hull) { world -> hull_flag_skips++; return false; }
+    if (!mpe_world_step_cfg (world) -> composite.hull) { world -> hull_flag_skips++; return false; }
     if ((!mpe_hull_slice_ok (world, a)) || (!mpe_hull_slice_ok (world, b))) { return false; }
     /* Four pair shapes: BOTH analytic (the exact ellipsoid-pair
      * reference — two exact ellipsoids must not degenerate to one of
@@ -2488,7 +2816,8 @@ static bool mpe_composite_has_void (const mig_part *parts, int count) {
     }
     return false;
 }
-int physics_world_add_composite (physics_world *world, const mig_part *parts, int count) {
+int physics_world_add_composite_surfaced (physics_world *world, const mig_part *parts,
+                                          const mig_part_surface *surfaces, int count) {
     if ((!world) || (!world -> bodies) || (!parts) || count <= 0) { return -1; }
     const int cap = physics_world_composite_cap (world);
     const int stored = (count > cap) ? cap : count;
@@ -2546,11 +2875,14 @@ int physics_world_add_composite (physics_world *world, const mig_part *parts, in
     if ((!isfinite (bound)) || (!(bound >= 0.01f)) || (bound > 100.0f)) { return -1; }
     math3 authored_inverse;
     if (physics_world_composite_inverse (&bridge.totals.inertia, &authored_inverse) != 0) { return -1; }
-    /* Build the pool records before touching world storage. */
-    composite_part staged [16];
+    /* Build the pool records before touching world storage. Sized to the
+     * structural ceiling, not the shipped default: an opt-in 17..64-part
+     * assembly used to write past a staged[16] and corrupt the stack. */
+    composite_part staged [mpe_composite_max_parts];
     const mpe_config_t *wcfg = mpe_world_cfg (world);
     for (int i = 0; i < stored; i++) {
-        physics_world_composite_part_from_mig (&staged [i], &bridge.parts [i], i, wcfg);
+        physics_world_composite_part_from_mig (&staged [i], &bridge.parts [i],
+                                               surfaces ? &surfaces [i] : NULL, i, wcfg);
     }
     /* Reserve before the pool append so the only remaining failure is the
      * append itself; a failed append leaves body_count and the counter
@@ -2584,6 +2916,11 @@ int physics_world_add_composite (physics_world *world, const mig_part *parts, in
     physics_world_bump_revision (world);
     return world -> body_count++;
 }
+
+int physics_world_add_composite (physics_world *world, const mig_part *parts, int count) {
+    return physics_world_add_composite_surfaced (world, parts, NULL, count);
+}
+
 void physics_world_clear (physics_world *world) {
     if (!world) { return; }
     world -> body_count = 0;
@@ -2620,7 +2957,8 @@ void physics_world_clear (physics_world *world) {
  * below (extracted verbatim from the former single loop). Non-static:
  * the legacy GUI tick reuses it so both step paths share one wake +
  * dispatch implementation (registry-routed, per-world config). */
-void physics_world_process_pair (physics_world *world, int index_a, int index_b, float dt, int *manifold_count_ptr) {
+static void physics_world_process_pair_cfg (physics_world *world, int index_a, int index_b, float dt,
+                                             int *manifold_count_ptr, const mpe_config_t *cfg) {
     if (!world || !world -> bodies || !manifold_count_ptr || !world -> manifolds) { return; }
     if ((index_a < 0) || (index_a >= world -> body_count)) { return; }
     if ((index_b < 0) || (index_b >= world -> body_count)) { return; }
@@ -2649,7 +2987,7 @@ void physics_world_process_pair (physics_world *world, int index_a, int index_b,
         int written = mpe_shape_dispatch_all (world, body_a, body_b, slots, room, &dropped);
         for (int i = 0; i < written; i++) {
             collision_data source = slots [i];
-            physics_world_prepare_detected_pair (world, index_a, index_b, dt, &source, &slots [i]);
+            physics_world_prepare_detected_pair (world, index_a, index_b, dt, cfg, &source, &slots [i]);
         } *manifold_count_ptr += written;
         if (dropped > 0) { world -> manifold_overflow_count += dropped; }
         return;
@@ -2666,11 +3004,17 @@ void physics_world_process_pair (physics_world *world, int index_a, int index_b,
             }
         }
         if (body_a->is_sleeping && body_b->is_sleeping) return;
-        physics_world_prepare_detected_pair (world, index_a, index_b, dt,
+        physics_world_prepare_detected_pair (world, index_a, index_b, dt, cfg,
                                              &narrowphase_collision,
                                              &world->manifolds[*manifold_count_ptr]);
         (*manifold_count_ptr)++;
     }
+}
+/* Public compatibility entry: external callers get the current world config;
+ * the canonical step passes its per-tick snapshot to _cfg above. */
+void physics_world_process_pair (physics_world *world, int index_a, int index_b, float dt, int *manifold_count_ptr) {
+    if (!world) { return; }
+    physics_world_process_pair_cfg (world, index_a, index_b, dt, manifold_count_ptr, mpe_world_cfg (world));
 } /* Solver stage dispatch: foreign solver_if hooks override per stage,
  * builtins run on the tick's config snapshot. Keeps the iteration loop
  * readable while making every stage hot-swappable. */
@@ -2691,13 +3035,13 @@ static void mpe_step_rolling (physics_world *world, collision_data *manifolds, i
     if (world -> solver_if && world -> solver_if -> rolling) {
         world -> solver_if -> rolling (world, manifolds, n, dt, world -> solver_state);
         return;
-    } collision_apply_rolling_resistance (manifolds, n, dt, cfg);
+    } collision_apply_rolling_resistance (manifolds, n, dt, cfg, world);
 }
 static void mpe_step_split (physics_world *world, collision_data *manifolds, int n, float dt, const mpe_config_t *cfg) {
     if (world -> solver_if && world -> solver_if -> split) {
         world -> solver_if -> split (world, manifolds, n, dt, world -> solver_state);
         return;
-    } collision_apply_split_impulse (manifolds, n, dt, cfg);
+    } collision_apply_split_impulse_world (manifolds, n, dt, cfg, world);
 }
 /* --- Shared step sub-blocks (extracted 2026-10-25, behaviour-preserving) ---
  * physics_world_step carried two bodies of code twice apiece: the manifold
@@ -2757,40 +3101,13 @@ static void mpe_step_call_foreign_modules (physics_world *world, float dt, bool 
     }
 }
 
-void physics_world_step (physics_world *world, float dt) {
+static void physics_world_step_inner (physics_world *world, float dt) {
     if (!world) { return; }
-    /* Telemetry is reset every step so a previous tick cannot leak into the
-     * overlay (and a degraded/empty tick reads as zero, not stale). */
-    world -> last_broadphase_pair_count = 0;
-    world -> last_manifold_count = 0;
-    if ((!world -> bodies) || (!(dt > 0.0f)) || (!isfinite (dt)) || (world -> body_count <= 0)) { return; }
-    /* DESPOT-2026-10-07 LIE-05: fixed-dt is caller discipline. Bitwise
-     * determinism requires identical dt sequences; variable-dt callers
-     * silently desync (damping pow(drag,dt), CCD sweep*dt, rotor |w|*dt/2).
-     * The GUI loop is fixed 1/60; headless callers must pin dt=1/60.
-     * Non-1/60 dt still steps (no breakage) but is LOUD so a variable-dt
-     * harness cannot claim determinism. */
-    if ((dt < 0.016666f) || (dt > 0.016668f)) {
-        /* P7: _Atomic — two worlds stepping on two threads raced the plain
-         * int (UB). Telemetry limit stands: first regime consumes the budget. */
-        static _Atomic int s_dt_warned = 0;
-        if (!MPE_ATOMIC_LOAD_n (&s_dt_warned, MPE_ATOMIC_RELAXED)) {
-            MPE_ATOMIC_STORE_n (&s_dt_warned, 1, MPE_ATOMIC_RELAXED);
-            fprintf (stderr, "[mpe] NON-CANONICAL dt=%.6f (canonical 1/60=0.016667); determinism twins must use identical dt\n",
-                     (double) dt);
-        }
-    }
-    /* TRUTH: spiral-of-death guard rescales time (dt>0.1s clamped, sim lags
-     * wall) instead of substepping. Substepping would preserve time at the
-     * cost of unbounded catch-up work; clamping bounds work and keeps every
-     * tick at fixed dt (determinism's first requirement). Time dilation
-     * under extreme lag is documented behavior, not hidden.
-     * DESPOT-2026-10-13: counted — twins with different lag histories used
-     * to diverge silently with no budget anywhere. */
-    if (dt > 0.1f) {
-        mpe_note_solver_clamp ("step dt", (double) dt, 0.1);
-        dt = 0.1f;
-    }
+    world -> last_buckling_guard_extra_sweeps = 0;
+    /* One canonical inner step: CCD sweep, narrowphase, solve, integrate,
+     * sleep and module hooks all run once here. The public wrapper owns
+     * validation, the 0.1 s clamp, the non-canonical warning and (opt-in)
+     * partitioning into repeated calls of this function. */
     /* DESPOT-2026-10-08 threading: per-body sanitize is order-independent
      * (disjoint writes). MT when MPE_THREADS>1 and n>=64, else serial.
      * Bitwise identical either way. */
@@ -2801,11 +3118,16 @@ void physics_world_step (physics_world *world, float dt) {
     for (int i = 0; i < world -> body_count; i++) {
         world -> bodies [i].max_relative_speed_sq = 0.0f;
     }
-    /* TRUTH: snapshot config once per tick. Menu/terminal mutating g_cfg
-     * mid-tick (between substeps) would otherwise change behavior halfway
-     * through the frame. Hot path uses these locals, never g_cfg directly.
-     * Phase-1: snapshot from per-world cfg (defaults to global). */
-    const mpe_config_t *step_cfg = mpe_world_cfg (world);
+    /* TRUTH: snapshot config BY VALUE once per tick. A pointer to the
+     * mutable world config is not a snapshot: a menu/module mutating the
+     * struct in place between phases still changes behaviour halfway through
+     * the frame. Step-path helpers read the same value through
+     * mpe_world_step_cfg(), so every stage agrees for the whole tick.
+     * Nested steps save/restore the outer snapshot. */
+    mpe_config_t step_cfg_snapshot = *mpe_world_step_cfg (world);
+    const mpe_config_t *step_cfg = &step_cfg_snapshot;
+    const mpe_config_t *saved_step_cfg = world -> step_cfg;
+    world -> step_cfg = step_cfg;
     const float step_gravity = step_cfg -> world.gravity;
     const float step_drag = step_cfg -> world.drag;
     const float step_ang_scale = step_cfg -> world.angular_damping_scale;
@@ -2842,12 +3164,13 @@ void physics_world_step (physics_world *world, float dt) {
         (!world -> manifold_sort_keys) || (!world -> pair_skipped) || (!world -> broadphase) || (!world -> island_parent) ||
         (!world -> island_label) || (!world -> island_awake_flags) || (!world -> ccd_time_remaining) ||
         (!world -> has_contact) || (!world -> tick_v0)) {
-        static _Atomic unsigned long s_degraded_ticks = 0;
+        static MPE_ATOMIC_TYPE(unsigned long) s_degraded_ticks = 0;
         unsigned long ndeg = MPE_ATOMIC_FETCH_ADD (&s_degraded_ticks, 1ul, MPE_ATOMIC_RELAXED) + 1ul;
         if ((ndeg <= 8) || ((ndeg % 1000) == 0)) {
             fprintf (stderr, "[mpe] DEGRADED tick %lu: scratch missing (low-mem); solving pairless, islands/ccd/contact flags stale\n",
                      ndeg);
-        } return;
+        } world -> step_cfg = saved_step_cfg;
+        return;
     } int manifold_count = 0;
     for (int q = 0; q < pair_count; q++) {
         world -> pair_skipped [q] = 0;
@@ -2899,7 +3222,7 @@ void physics_world_step (physics_world *world, float dt) {
             if ((body_a -> is_sleeping) && (body_b -> is_sleeping)) { continue; }
             bool slept_a = body_a -> is_sleeping;
             bool slept_b = body_b -> is_sleeping;
-            physics_world_process_pair (world, index_a, index_b, dt, &manifold_count);
+            physics_world_process_pair_cfg (world, index_a, index_b, dt, &manifold_count, step_cfg);
             world -> pair_skipped [p] = 0;
             if ((slept_a && !body_a -> is_sleeping) || (slept_b && !body_b -> is_sleeping)) { revisit_woke = true; }
         }
@@ -2991,7 +3314,7 @@ void physics_world_step (physics_world *world, float dt) {
     /* Solver islands: union pairs + joints, then flag each manifold.
      * Fully-sleeping islands skip the iteration/relaxation loops below
      * (exact no-ops: zero velocity, zeroed inverses). */
-    islands_build (world, world -> pair_buffer, pair_count);
+    islands_build (world, world -> manifolds, manifold_count);
     mpe_step_flag_manifolds_awake (world, manifold_count);
     collision_manifold_solve_order (world, world -> manifolds, manifold_count, world -> manifold_order);
     vector3 gravity = {0.0f, step_gravity, 0.0f};
@@ -3010,11 +3333,11 @@ void physics_world_step (physics_world *world, float dt) {
     for (int i = 0; i < world -> body_count; i++) {
         rigidbody *rb = &world -> bodies [i];
         if ((rb -> static_state) || (rb -> is_sleeping) || (rb -> kinematic)) { continue; }
-        /* DESPOT-2026-10-20 CCD-TOI GRAVITY: sweep-clamped bodies skip the
-         * gravity push entirely. The sweep banked gravity over [0,toi] in
-         * v_toi, and the post-impulse flight is constant-velocity by
-         * engine convention, so [toi,dt] gravity has no owned window.
-         * Forces/torques/damping below still integrate the full dt. */
+        /* CCD-TOI GRAVITY: the sweep banked gravity over [0,toi] in v_toi.
+         * Do NOT add a full-tick push here: the Poisson gate must see the
+         * touch speed, not touch + g*dt. The [toi,dt] increment is applied
+         * after all velocity solves, immediately before position integration
+         * (free-flight bodies get it from the exact remainder integrator). */
         if (world -> ccd_time_remaining) {
             float rem = world -> ccd_time_remaining [i];
             if ((rem > 0.0f) && (rem < dt)) { continue; }
@@ -3045,38 +3368,28 @@ void physics_world_step (physics_world *world, float dt) {
     /* TRUTH: scale=1.0 means NO extra rotary damping (retention 1.0), even
      * when drag<1 damps translation. Air barely damps rotation; coupling
      * them (old: pow(drag*scale)) damped spin in vacuum whenever drag<1.
-     * FIX-AUDIT: angular scale was hardcoded 0.97 (damped even at drag=1). */
-    float ang_base = drag_clamped * step_ang_scale;
+     * FIX-AUDIT: the comment claimed decoupling while the code still
+     * multiplied by drag_clamped; use the scale alone. */
+    float ang_base = step_ang_scale;
     if (!isfinite (ang_base) || ang_base <= 0.0f)
         ang_base = 1.0f;
     if (ang_base > 1.0f)
         ang_base = 1.0f;
-    float angular_damping =
-        (step_ang_scale >= 1.0f) ? 1.0f : (float) det_pow_retention ((double) ang_base, (double) dt);
+    float angular_damping = (float) det_pow_retention ((double) ang_base, (double) dt);
     /* Springs before integration (weak-linked canonical entry). */
     if (mpe_springs_apply) { mpe_springs_apply (world, dt); }
     constraint_apply_motors (world, dt); /* MPE_FTC_067 */
     /* Phase-2: foreign forcefield / motor modules (pre-integration). */
     mpe_step_call_foreign_modules (world, dt, true);
-    /* DESPOT-2026-10-20 CCD-TOI GRAVITY: a sweep-clamped body arrives here
-     * with velocity already advanced to the touch speed (collision_ccd
-     * applies v_toi, gravity over [0,toi] banked) and its position
-     * teleported to the hit. Integrating gravity over the full dt on top of
-     * v_toi double-counts [0,toi] and adds [toi,dt], so the Poisson gate
-     * recorded one extra g*dt on every CCD-bounced impact (flat slam:
-     * approach read 2.96 vs the physical 2.80 touch speed; bounce exits
-     * hot, chains run a bounce long, and marginal sub-threshold impacts
-     * turned into bounces). The gravity increment is therefore excluded
-     * for clamped bodies at the force_accumulator add site above; this
-     * integrate keeps the FULL dt so motors, springs, damping, the
-     * torque-free L-conservation rotor advance, and the per-tick
-     * quaternion normalisation are preserved verbatim (skipping them -
-     * earlier body_dt=0 attempt - stalled MFS motor pivots and left the
-     * quaternion off its normalisation fixed point, which the scene
-     * round-trip's unconditional renormalisation then flagged). The
-     * post-impulse flight stays constant-velocity by engine convention, so
-     * [toi,dt] gravity is deliberately unowned. Non-clamped bodies
-     * (rem == dt) integrate the full tick with gravity as before. */
+    /* CCD-TOI GRAVITY: a sweep-clamped body arrives here with velocity at the
+     * touch speed (gravity over [0,toi] banked by collision_ccd) and its pose
+     * teleported to the hit. A full-tick gravity push here would double-count
+     * [0,toi] and inflate every Poisson gate; it is excluded above. Velocity
+     * integration still uses the full dt so motors, springs, damping, the
+     * torque-free rotor and quaternion normalisation advance verbatim. The
+     * remaining [toi,dt] gravity increment is applied after the velocity
+     * solves, not dropped: exact free-flight integrates it over the remainder,
+     * constrained bodies get the explicit v += g*rem near the end of step. */
     for (int i = 0; i < world -> body_count; i++) {
         rb_integrate_velocity (&world -> bodies [i], dt, linear_damping, angular_damping);
     }
@@ -3105,11 +3418,7 @@ void physics_world_step (physics_world *world, float dt) {
      * bodies awake after the flags were computed, leaving joint+contact
      * solves skipped for a tick (broken hinge response). Rebuild cheaply
      * (O(pairs), idempotent) so iteration skips match live sleep state. */
-    /* TRUTH: islands were built before motors/forces ran; motor wake flips
-     * bodies awake after the flags were computed, leaving joint+contact
-     * solves skipped for a tick (broken hinge response). Rebuild cheaply
-     * (O(pairs), idempotent) so iteration skips match live sleep state. */
-    islands_build (world, world -> pair_buffer, pair_count);
+    islands_build (world, world -> manifolds, manifold_count);
     mpe_step_flag_manifolds_awake (world, manifold_count);
     /* Solver iterations with joint coupling inside the loop. */
     int solver_iterations = step_iterations;
@@ -3144,9 +3453,18 @@ void physics_world_step (physics_world *world, float dt) {
                 if (isfinite (p) && (p > worst_pen)) { worst_pen = p; }
             }
         }
-            if (worst_pen > step_cfg -> solver.penetration_slop) {
+            int any_awake = 0;
+            for (int b = 0; b < world -> body_count; b++) {
+                if (!world -> bodies [b].is_sleeping) { any_awake = 1; break; }
+            }
+            if (mpe_buckling_guard_should_run (world -> buckling_guard_cooldown_policy, (any_awake != 0),
+                                                worst_pen, step_cfg -> solver.penetration_slop,
+                                                &world -> buckling_guard_last_worst_penetration,
+                                                &world -> buckling_guard_stall_ticks, 2) &&
+                (worst_pen > step_cfg -> solver.penetration_slop)) {
                 int extra = 128 - solver_iterations;
                 if (extra > 32) { extra = 32; }
+                world -> last_buckling_guard_extra_sweeps = extra;
                 for (int iter = 0; iter < extra; iter++) {
                     mpe_parallel_solve_sweep (world, manifold_count, dt, solver_iterations + iter, step_cfg, false);
                     constraint_solve_all (world, dt);
@@ -3199,7 +3517,7 @@ void physics_world_step (physics_world *world, float dt) {
             continue;
         }
         if (world -> bodies [ia].is_sleeping && world -> bodies [ib].is_sleeping) { continue; }
-        physics_world_process_pair (world, ia, ib, dt, &manifold_count);
+        physics_world_process_pair_cfg (world, ia, ib, dt, &manifold_count, step_cfg);
         world -> pair_skipped [p] = 0;
     }
     if (manifold_count > late_manifold_start) {
@@ -3249,7 +3567,23 @@ void physics_world_step (physics_world *world, float dt) {
             sleep_restore_body -> velocity = vector3_zero ();
             sleep_restore_body -> angular_velocity = vector3_zero ();
         }
-    } contact_cache_save (world, world -> manifolds, manifold_count);
+    }
+    /* CCD remainder ownership: collision_ccd_apply_range banked gravity over
+     * [0,toi]; the force-accumulator add was skipped so the Poisson gate sees
+     * the true touch speed. Gravity over [toi,dt] is applied here, AFTER every
+     * velocity-level solver stage, to constrained bodies. Contact-free/joint-
+     * free bodies take the exact free-flight path below, which restores v_toi
+     * and integrates gravity over the remainder there. Exactly once in both
+     * branches; the old constrained branch dropped it entirely. */
+    if (world -> ccd_time_remaining) {
+        for (int i = 0; i < world -> body_count; i++) {
+            float rem = world -> ccd_time_remaining [i];
+            rigidbody *rb = &world -> bodies [i];
+            if ((rem <= 0.0f) || (rem >= dt) || rb -> static_state || rb -> is_sleeping || rb -> kinematic) { continue; }
+            rb -> velocity.y += step_gravity * rem;
+        }
+    }
+    contact_cache_save (world, world -> manifolds, manifold_count);
     /* TRUTH P0-1+P0-3: integrate CCD remainder with exact free-flight
      * for contact-free AND joint-free bodies (analytic gravity+drag solution),
      * original symplectic Euler for constrained bodies.
@@ -3324,6 +3658,73 @@ void physics_world_step (physics_world *world, float dt) {
      * match distance, which is the correct invalidation path. Scene loads
      * (pool invalidation) keep their explicit clears. */
     world -> last_manifold_count = manifold_count;
+    world -> step_cfg = saved_step_cfg;
+}
+void physics_world_step (physics_world *world, float dt) {
+    if (!world) { return; }
+    /* Telemetry is reset per PUBLIC step, not per inner substep: overlays
+     * must see the work done for the caller's whole dt. */
+    world -> last_broadphase_pair_count = 0;
+    world -> last_manifold_count = 0;
+    world -> last_buckling_guard_extra_sweeps = 0;
+    if ((!world -> bodies) || (!(dt > 0.0f)) || (!isfinite (dt)) || (world -> body_count <= 0)) { return; }
+
+    /* DESPOT-2026-10-07 LIE-05: fixed-dt is caller discipline. Bitwise
+     * determinism requires identical dt sequences; variable-dt callers
+     * silently desync (damping pow(drag,dt), CCD sweep*dt, rotor |w|*dt/2).
+     * Non-1/60 dt still steps but is LOUD so a variable-dt harness cannot
+     * claim determinism. The warning is about the EFFECTIVE dt: a 1.0 s
+     * caller is clamped to 0.1 s first, exactly as before. */
+    float effective_dt = dt;
+    if (effective_dt > 0.1f) {
+        mpe_note_solver_clamp ("step dt", (double) effective_dt, 0.1);
+        effective_dt = 0.1f;
+    }
+    if ((effective_dt < 0.016666f) || (effective_dt > 0.016668f)) {
+        static MPE_ATOMIC_TYPE(int) s_dt_warned = 0;
+        if (!MPE_ATOMIC_LOAD_n (&s_dt_warned, MPE_ATOMIC_RELAXED)) {
+            MPE_ATOMIC_STORE_n (&s_dt_warned, 1, MPE_ATOMIC_RELAXED);
+            fprintf (stderr, "[mpe] NON-CANONICAL effective dt=%.6f (canonical 1/60=0.016667); determinism twins must use identical dt\n",
+                     (double) effective_dt);
+        }
+    }
+
+    /* TRUE substepping is opt-in. `timestep.max_substeps` remains the GUI
+     * frame catch-up cap; this knob partitions ONE canonical step into N
+     * FULL inner steps (fresh CCD remainders, broadphase, solve, integrate,
+     * sleep and module hooks). Default 1 keeps every shipped trajectory,
+     * hash and fixed-seed torture envelope exactly unchanged. */
+    mpe_config_t outer_cfg = *mpe_world_cfg (world);
+    int nsub = outer_cfg.timestep.integration_substeps;
+    if (nsub < MPE_INTEGRATION_SUBSTEPS_MIN) {
+        mpe_note_solver_clamp ("integration_substeps", (double) nsub, MPE_INTEGRATION_SUBSTEPS_MIN);
+        nsub = MPE_INTEGRATION_SUBSTEPS_MIN;
+    } else if (nsub > MPE_INTEGRATION_SUBSTEPS_MAX) {
+        mpe_note_solver_clamp ("integration_substeps", (double) nsub, MPE_INTEGRATION_SUBSTEPS_MAX);
+        nsub = MPE_INTEGRATION_SUBSTEPS_MAX;
+    }
+
+    const mpe_config_t *saved_step_cfg = world -> step_cfg;
+    world -> step_cfg = &outer_cfg; /* nested-step-safe outer snapshot */
+    if (nsub == 1) {
+        physics_world_step_inner (world, effective_dt);
+    } else {
+        const float base_dt = effective_dt / (float) nsub;
+        int pair_sum = 0, manifold_sum = 0, guard_sweep_sum = 0;
+        for (int s = 0; s < nsub; s++) {
+            float this_dt = (s == nsub - 1) ? effective_dt - base_dt * (float) (nsub - 1) : base_dt;
+            if (!(this_dt > 0.0f) || !isfinite (this_dt)) { this_dt = base_dt; }
+            physics_world_step_inner (world, this_dt);
+            pair_sum += world -> last_broadphase_pair_count;
+            manifold_sum += world -> last_manifold_count;
+            guard_sweep_sum += world -> last_buckling_guard_extra_sweeps;
+            if ((!world -> bodies) || (world -> body_count <= 0)) { break; }
+        }
+        world -> last_broadphase_pair_count = pair_sum;
+        world -> last_manifold_count = manifold_sum;
+        world -> last_buckling_guard_extra_sweeps = guard_sweep_sum;
+    }
+    world -> step_cfg = saved_step_cfg;
 } /* R3-07: Containment walls.
  *
  * Adds four static cube bodies around the playable area.
@@ -3345,7 +3746,19 @@ void physics_world_step (physics_world *world, float dt) {
 int physics_world_add_boundary_walls (physics_world *world, float half_width, float half_depth, float wall_height,
                                       float wall_thickness) {
     if (!world) { return -1; }
-    if ((half_width <= 0.0f) || (half_depth <= 0.0f) || (wall_height <= 0.0f) || (wall_thickness <= 0.0f)) { return -1; }
+    if ((!isfinite (half_width)) || (!isfinite (half_depth)) || (!isfinite (wall_height)) ||
+        (!isfinite (wall_thickness)) || (half_width <= 0.0f) || (half_depth <= 0.0f) ||
+        (wall_height <= 0.0f) || (wall_thickness <= 0.0f)) { return -1; }
+    /* Transaction: reserve all four slots before the first append. The old
+     * code committed each wall immediately, so a pool ceiling reached on
+     * wall 3 or 4 left a partial (and silently asymmetric) containment box
+     * behind while reporting failure. */
+    const int base = world -> body_count;
+    if ((base < 0) || (base > mpe_max_bodies - 4)) { return -1; }
+    while (world -> body_capacity < base + 4) {
+        if (physics_world_grow_bodies (world) != 0) { return -1; }
+    }
+    const uint32_t saved_next_id = world -> next_object_id;
     float hy = wall_height * 0.5f;
     float ht = wall_thickness * 0.5f;
     /* PHYSICS-NOTE: long axes overshoot by the full wall_thickness so
@@ -3364,6 +3777,15 @@ int physics_world_add_boundary_walls (physics_world *world, float half_width, fl
     /* West wall: -X side */
     int west = physics_world_add_cube (world, (vector3) {-(half_width + ht), hy, 0.0f},
                                        (vector3) {ht, hy, half_depth + wall_thickness}, 0.0f);
-    if ((north < 0) || (south < 0) || (east < 0) || (west < 0)) { return -1; }
+    if ((north < 0) || (south < 0) || (east < 0) || (west < 0)) {
+        /* Append-only tail: rewinding the watermark discards exactly the
+         * four attempted walls. Bump the id cache so abandoned ids cannot
+         * resolve to an index, and restore the id counter for observation-
+         * level atomicity. */
+        world -> body_count = base;
+        world -> next_object_id = saved_next_id;
+        physics_world_bump_revision (world);
+        return -1;
+    }
     return 0;
 }

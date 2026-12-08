@@ -100,11 +100,13 @@ const mpe_ecosystem_desc_t *mpe_ecosystem_find (const char *name) {
         return 0;
     pthread_mutex_lock (&s_eco_lock);
     const mpe_ecosystem_desc_t *out = 0;
-    for (int i = 0; i < 16; i++)
+    for (int i = 0; i < 16; i++) {
         if (s_eco_live [i] && s_ecosystems [i].name && strcmp (s_ecosystems [i].name, name) == 0) {
-        out = &s_ecosystems [i];
-        break;
-    } pthread_mutex_unlock (&s_eco_lock);
+            out = &s_ecosystems [i];
+            break;
+        }
+    }
+    pthread_mutex_unlock (&s_eco_lock);
     return out;
 }
 int mpe_ecosystem_count (void) {

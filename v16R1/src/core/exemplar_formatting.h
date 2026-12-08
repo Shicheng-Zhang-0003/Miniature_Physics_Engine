@@ -65,7 +65,7 @@ static inline float vector3_length_squared (vector3 vector) {
     return vector3_scaling (vector, 1.0f / length);
 } // Quarternion (4D) Functions
 // Orientation in rotational w-axis w/o gimbal in any axis
-static inline vector4 vector4_identity () {return (vector4) {1.0f, 0.0f, 0.0f, 0.0f};}
+static inline vector4 vector4_identity (void) {return (vector4) {1.0f, 0.0f, 0.0f, 0.0f};}
 static inline vector4 vector4_normalisation (vector4 quaternion) {
     if ((!isfinite (quaternion.w)) || (!isfinite (quaternion.x)) || (!isfinite (quaternion.y)) || (!isfinite (quaternion.z))) {return vector4_identity ();}
     /* TRUTH: accumulate in double. float accumulation overflows to Inf for
@@ -120,7 +120,7 @@ static inline vector4 vector4_from_axis_with_angle (vector3 rotation_axis, float
     if ((!isfinite (nlen_sq)) || (nlen_sq < 0.5f)) {return vector4_identity ();}
     return (vector4) {cosf (half_angle), normalized_axis.x * sine_half_angle, normalized_axis.y * sine_half_angle, normalized_axis.z * sine_half_angle};
 } // 3 ^ 3 matrix Functions
-static inline math3 math3_identity () {
+static inline math3 math3_identity (void) {
     math3 result_matrix = {{{0}}};
     result_matrix.matrix [0][0] = 1.0f;
     result_matrix.matrix [1][1] = 1.0f;

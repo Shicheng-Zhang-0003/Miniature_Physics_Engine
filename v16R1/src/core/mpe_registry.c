@@ -415,11 +415,13 @@ const mpe_broadphase_if_t *mpe_find_broadphase (const char *name) {
         return 0;
     pthread_mutex_lock (&s_reg_lock);
     const mpe_broadphase_if_t *out = 0;
-    for (int i = 0; i < s_broad_count; i++)
+    for (int i = 0; i < s_broad_count; i++) {
         if (s_broad [i].live && strcmp (s_broad [i].name, name) == 0) {
-        out = &s_broad [i].iface;
-        break;
-    } pthread_mutex_unlock (&s_reg_lock);
+            out = &s_broad [i].iface;
+            break;
+        }
+    }
+    pthread_mutex_unlock (&s_reg_lock);
     return out;
 }
 const mpe_solver_if_t *mpe_find_solver (const char *name) {
@@ -427,11 +429,13 @@ const mpe_solver_if_t *mpe_find_solver (const char *name) {
         return 0;
     pthread_mutex_lock (&s_reg_lock);
     const mpe_solver_if_t *out = 0;
-    for (int i = 0; i < s_solver_count; i++)
+    for (int i = 0; i < s_solver_count; i++) {
         if (s_solvers [i].live && strcmp (s_solvers [i].name, name) == 0) {
-        out = &s_solvers [i].iface;
-        break;
-    } pthread_mutex_unlock (&s_reg_lock);
+            out = &s_solvers [i].iface;
+            break;
+        }
+    }
+    pthread_mutex_unlock (&s_reg_lock);
     return out;
 }
 static void module_store (int i, const mpe_module_desc_t *desc, int keep_origin) {
@@ -591,11 +595,13 @@ const mpe_module_desc_t *mpe_find_module (const char *name) {
         return 0;
     pthread_mutex_lock (&s_reg_lock);
     const mpe_module_desc_t *out = 0;
-    for (int i = 0; i < s_module_count; i++)
+    for (int i = 0; i < s_module_count; i++) {
         if (s_module_live [i] && strcmp (s_modules [i].name, name) == 0) {
-        out = &s_modules [i];
-        break;
-    } pthread_mutex_unlock (&s_reg_lock);
+            out = &s_modules [i];
+            break;
+        }
+    }
+    pthread_mutex_unlock (&s_reg_lock);
     return out;
 } /* Built-in pair handlers forward the world's config snapshot. */
 static const mpe_config_t *wrap_cfg (mpe_world_t *w) {
@@ -615,6 +621,7 @@ static bool wrap_cyl_cyl (rigidbody *a, rigidbody *b, void *out, mpe_world_t *w)
 static bool wrap_h_s (rigidbody *a, rigidbody *b, void *out, mpe_world_t *w) {return mpe_hull_collide_sphere (a, b, out, w);}
 static bool wrap_h_c (rigidbody *a, rigidbody *b, void *out, mpe_world_t *w) {return mpe_hull_collide_cube (a, b, out, w);}
 static bool wrap_h_h (rigidbody *a, rigidbody *b, void *out, mpe_world_t *w) {return mpe_hull_collide_hull (a, b, out, w);}
+static bool wrap_h_cyl (rigidbody *a, rigidbody *b, void *out, mpe_world_t *w) {return mpe_hull_collide_cylinder (a, b, out, w);}
 /* Builtin stage backends: exact current behaviour, registered under
  * canonical names so `mod use-broadphase hash` / `mod use-solver
  * seq-impulse` round-trips to the defaults. */
@@ -634,11 +641,12 @@ static void builtin_solver_poisson (mpe_world_t *world, void *manifolds, int n, 
 }
 static void builtin_solver_rolling (mpe_world_t *world, void *manifolds, int n, float dt, void *mod_state) {
     (void) mod_state;
-    collision_apply_rolling_resistance ((collision_data *) manifolds, n, dt, wrap_cfg (world));
+    collision_apply_rolling_resistance ((collision_data *) manifolds, n, dt, wrap_cfg (world), world);
 }
 static void builtin_solver_split (mpe_world_t *world, void *manifolds, int n, float dt, void *mod_state) {
     (void) mod_state;
-    collision_apply_split_impulse ((collision_data *) manifolds, n, dt, wrap_cfg (world));
+    collision_apply_split_impulse_world ((collision_data *) manifolds, n, dt, wrap_cfg (world),
+                                        (physics_world *) world);
 }
 static const mpe_broadphase_if_t s_builtin_broadphase = {builtin_broadphase_generate};
 static const mpe_solver_if_t s_builtin_solver = {builtin_solver_resolve, builtin_solver_poisson, builtin_solver_rolling,
@@ -652,12 +660,13 @@ static void mpe_register_builtins_once (void) {
     mpe_register_pair_handler (2, 0, -1, -1, wrap_cyl_s, "cyl-sphere");
     mpe_register_pair_handler (2, 1, -1, -1, wrap_cyl_c, "cyl-cube");
     mpe_register_pair_handler (2, 2, -1, -1, wrap_cyl_cyl, "cyl-cyl");
-    /* MIG WP2.6 2.6.5: object_hull=5 (append-only enum). Hull-vs-cylinder
-     * is a later brick (no SAT reference pair exists for it yet); an
-     * unregistered pair dispatches to no contact, never a guess. */
+    /* MIG WP2.6 2.6.5: object_hull=5 (append-only enum). Hull-cylinder uses
+     * the finite-cylinder convex SAT proxy; mixed hull/cylinder scenes now
+     * dispatch a real contact instead of silently producing none. */
     mpe_register_pair_handler ((int) object_hull, (int) object_sphere, -1, -1, wrap_h_s, "hull-sphere");
     mpe_register_pair_handler ((int) object_hull, (int) object_cube, -1, -1, wrap_h_c, "hull-cube");
     mpe_register_pair_handler ((int) object_hull, (int) object_hull, -1, -1, wrap_h_h, "hull-hull");
+    mpe_register_pair_handler ((int) object_hull, (int) object_cylinder, -1, -1, wrap_h_cyl, "hull-cyl");
     mpe_register_broadphase ("hash", &s_builtin_broadphase);
     mpe_register_solver ("seq-impulse", &s_builtin_solver);
     /* Pin the builtin pair slots: indices below this count refuse

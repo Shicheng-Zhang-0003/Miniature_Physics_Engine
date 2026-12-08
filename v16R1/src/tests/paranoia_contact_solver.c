@@ -283,7 +283,7 @@ int main (void) {
         cp -> base_normal_impulse = 2.0f;
         cp -> accumulated_normal_impulse = 5.0f;
         collision_apply_poisson_restitution (&manifold, 1, &g_cfg);
-        collision_apply_rolling_resistance (&manifold, 1, 1.0f, &g_cfg);
+        collision_apply_rolling_resistance (&manifold, 1, 1.0f, &g_cfg, NULL);
         float expected_spin = 7.5f; /* 10 - (μ * Ncompression * R / I) = 7.5 */
         float spin_error = fabsf (world.bodies [sphere].angular_velocity.z - expected_spin);
         printf ("[INFO] rolling_compression base=%.3f post_poisson=%.3f spin=%.4f expected=%.4f\n",

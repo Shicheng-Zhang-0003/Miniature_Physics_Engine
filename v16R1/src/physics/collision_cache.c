@@ -30,12 +30,6 @@ static inline uint32_t contact_pair_key (uint32_t id_a, uint32_t id_b) {
     key *= 0x94d049bb133111ebULL;
     key ^= key >> 31;
     return (uint32_t) (key & contact_hash_mask);
-} static inline vector4 collision_inverse_orientation (vector4 orientation) {
-    return (vector4) {orientation.w, -orientation.x, -orientation.y, -orientation.z};
-} static inline vector3 collision_world_offset_to_body_local (rigidbody *body, vector3 world_offset) {
-    return vector4_rotate_to_vector3 (collision_inverse_orientation (body -> orientation), world_offset);
-} static inline vector3 collision_body_local_to_world_offset (rigidbody *body, vector3 local_offset) {
-    return vector4_rotate_to_vector3 (body -> orientation, local_offset);
 }
 void contact_cache_stats_reset (struct physics_world *world) {
     if (!world) { return; }
@@ -146,8 +140,15 @@ void contact_cache_save (struct physics_world *world, collision_data *manifolds,
             cc -> local_position_b = cp -> local_position_b;
             cc -> accumulated_normal_impulse = cp -> accumulated_normal_impulse;
             cc -> accumulated_tangent_impulse = cp -> accumulated_tangent_impulse;
-            /* (compression fields intentionally unsaved: reserved/ABI, the
-             * solver derives compression as normal-minus-base). */
+            /* Opt-in post-restitution cache policy: save the PRE-Poisson
+             * compression snapshot, not the bounced normal impulse. The
+             * default leaves the reserved field untouched (it is never
+             * read), so shipped cache bytes and trajectories stay exact. */
+            if (world -> warm_start_compression_policy) {
+                float comp = cp -> base_compression_impulse;
+                cc -> accumulated_compression_impulse =
+                    (isfinite (comp) && comp > 0.0f && comp < 1.0e6f) ? comp : 0.0f;
+            }
             /* Remember the stick frame for resting contacts next tick. */
             cc -> tangent_dir = cp -> tangent_vector;
         }

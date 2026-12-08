@@ -4,7 +4,7 @@
 #include "core/rigidbody.h"
 #include "config/mpe_config.h"
 #define DT (1.0f / 60.0f)
-int main () {
+int main (void) {
     mpe_config_init ();
     g_cfg.timestep.solver_iterations = 128;
     g_cfg.sleep.enable = 0;

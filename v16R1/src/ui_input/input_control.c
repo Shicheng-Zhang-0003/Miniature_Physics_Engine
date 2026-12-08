@@ -4,7 +4,10 @@
 #include "input_state.h"
 #include "camera.h"
 #include "mouse_lock.h"
-#include "editor.h" /* MIG WP8: CAD_MENU_PAGE_* + cad_menus_* */
+#include "editor.h"
+#include "cad_menus.h"
+#include "cad_window.h" /* MIG WP8: CAD menus are scoped to the CAD window */
+#include "../cad/cad_menu_logic.h" /* CAD_MENU_PAGE_* source of truth */
 #include <gdk/gdkkeysyms.h>
 extern camera main_camera_fov;
 extern int selected_object;
@@ -82,6 +85,15 @@ gboolean on_keypress (GtkEventControllerKey *w, guint keyval, guint keycode, Gdk
     (void) keycode;
     (void) state;
     input_status *st = (input_status *) user_data_stored;
+    /* An open CAD menu owns the keyboard BEFORE any latch below can be
+     * set: G/H/J/K are menu moves (not robot drive), 7/8/9 are page
+     * switches (not spawner/velocity menus), and 0 closes the menu. */
+    if (st -> cad_menu_level > 0 && cad_menus_key_press (keyval)) {
+        return TRUE;
+    }
+    /* While the CAD window is open its 7/8/9 pages own those digits —
+     * the spawner/velocity/scene menus must not also fire. */
+    const int cad_ctx = cad_window_active ();
     if (keyval == GDK_KEY_w || keyval == GDK_KEY_W)
         st -> w_key_pressed = true;
     if (keyval == GDK_KEY_a || keyval == GDK_KEY_A)
@@ -146,13 +158,13 @@ gboolean on_keypress (GtkEventControllerKey *w, guint keyval, guint keycode, Gdk
         st -> k_key_pressed = true;
     if (keyval == GDK_KEY_l || keyval == GDK_KEY_L)
         st -> l_key_pressed = true;
-    if ((keyval == GDK_KEY_9) && !config_menu_is_open ()) {
+    if ((keyval == GDK_KEY_9) && !config_menu_is_open () && !cad_ctx && st -> cad_menu_level == 0) {
         st -> spawner_menu_level = 0;
         st -> velocity_menu_level = 0;
         st -> object_menu_level = 0;
         st -> is_menu_open = !st -> is_menu_open;
     }
-    if ((keyval == GDK_KEY_8) && !config_menu_is_open ()) {
+    if ((keyval == GDK_KEY_8) && !config_menu_is_open () && !cad_ctx && st -> cad_menu_level == 0) {
         st -> is_menu_open = false;
         st -> velocity_menu_level = 0;
         st -> object_menu_level = 0;
@@ -161,7 +173,7 @@ gboolean on_keypress (GtkEventControllerKey *w, guint keyval, guint keycode, Gdk
         else
         st -> spawner_menu_level = 1;
     }
-    if ((keyval == GDK_KEY_7) && !config_menu_is_open ()) {
+    if ((keyval == GDK_KEY_7) && !config_menu_is_open () && !cad_ctx && st -> cad_menu_level == 0) {
         st -> is_menu_open = false;
         st -> spawner_menu_level = 0;
         st -> object_menu_level = 0;
@@ -203,28 +215,23 @@ gboolean on_keypress (GtkEventControllerKey *w, guint keyval, guint keycode, Gdk
         !st -> is_menu_open && st -> spawner_menu_level == 0 &&
         st -> velocity_menu_level == 0 && st -> object_menu_level == 0)
         st -> cad_window_pressed = true;
-    if ((keyval == GDK_KEY_7) && !st -> is_menu_open && !config_menu_is_open () &&
-        st -> spawner_menu_level == 0 && st -> velocity_menu_level == 0 && st -> object_menu_level == 0) {
-        st -> cad_menu_level = CAD_MENU_PAGE_SELECTION;
-        cad_menus_set_level (st -> cad_menu_level);
-    }
-    if ((keyval == GDK_KEY_8) && !st -> is_menu_open && !config_menu_is_open () &&
-        st -> spawner_menu_level == 0 && st -> velocity_menu_level == 0 && st -> object_menu_level == 0) {
-        st -> cad_menu_level = CAD_MENU_PAGE_ADD;
-        cad_menus_set_level (st -> cad_menu_level);
-    }
-    if ((keyval == GDK_KEY_9) && !st -> is_menu_open && !config_menu_is_open () &&
-        st -> spawner_menu_level == 0 && st -> velocity_menu_level == 0 && st -> object_menu_level == 0) {
-        st -> cad_menu_level = CAD_MENU_PAGE_GROUP_CLIPBOARD;
-        cad_menus_set_level (st -> cad_menu_level);
-    }
-    if ((keyval == GDK_KEY_0) && !st -> is_menu_open && st -> cad_menu_level > 0 && !config_menu_is_open () &&
-        st -> spawner_menu_level == 0 && st -> velocity_menu_level == 0 && st -> object_menu_level == 0) {
-        cad_menus_set_level (0);
-        st -> cad_menu_level = 0;
-    }
-    if (st -> cad_menu_level > 0) {
-        cad_menus_key_press (keyval);
+    /* Open a CAD page only from the ROOT state and only while the CAD
+     * window is live. `cad_menus_set_level` is the authority: st's level
+     * follows it, never leads it. */
+    if (st -> cad_menu_level == 0 && cad_ctx && !editor_dialog_is_active () &&
+        !st -> is_menu_open && !config_menu_is_open () &&
+        !module_config_menu_is_open () && st -> spawner_menu_level == 0 &&
+        st -> velocity_menu_level == 0 && st -> object_menu_level == 0) {
+        int page = 0;
+        if (keyval == GDK_KEY_7) { page = CAD_MENU_PAGE_SELECTION; }
+        else if (keyval == GDK_KEY_8) { page = CAD_MENU_PAGE_ADD; }
+        else if (keyval == GDK_KEY_9) { page = CAD_MENU_PAGE_GROUP; }
+        if (page && cad_menus_set_level (page)) {
+            st -> cad_menu_level = page;
+            /* The opening digit is consumed here; it must never also be
+             * interpreted as a page-8/9 action on the new page. */
+            return TRUE;
+        }
     }
     if (st -> is_menu_open) {
         if (keyval == GDK_KEY_1)

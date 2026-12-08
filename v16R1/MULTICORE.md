@@ -31,6 +31,19 @@ across simultaneous `physics_world_step` calls, while each world's data
 remains independent. Pair handlers can be called concurrently and must
 follow the thread-safety contract in [`MODULES.md`](MODULES.md).
 
+### Opt-in grain and guard policies
+
+`MPE_POOL_CHUNKED=1` switches each parallel phase from one claimed item per
+worker to one contiguous chunk per worker. Pool task telemetry counts chunks
+(not items) in this mode, so a chunk is fully claimed before it executes.
+Default off keeps the shipped one-index queue.
+
+Tall stacks can opt into buckling-guard retirement by setting
+`world->buckling_guard_cooldown_policy = true`. Cross-tick penetration that
+stops improving for two attempts retires the extra sweeps; a fresh buckle or
+a fully asleep stack re-arms it. Default off preserves the 32-extra-sweep
+shipped behavior. Neither policy is an F11 registry key.
+
 ---
 
 ## 2. Why Islands Parallelize Cleanly
@@ -100,7 +113,9 @@ serial at any thread count.
 
 ## 4. Determinism
 
-- GCC/Clang: bitwise twins at any thread count (proven).
+- GCC/Clang: bitwise twins verified in CI for `-O0`/`-O2` at
+  `MPE_THREADS=1/4/8` (12 fresh-process combinations share one 12-island
+  state hash). Untested compilers/opt levels remain unclaimed.
 - MSVC: needs `/fp:strict` (no FMA contraction) for the same guarantee —
   **unproven on Windows**. Scope bitwise-twin claims to GCC/Clang until
   MSVC flags land in CI.

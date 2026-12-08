@@ -1,8 +1,13 @@
 # MPE External Validation
 
-> Current head note (2026-11-21): core verification remains green (quick 95/95,
-> suite 81/79+2, MFS gated 5/0, MGB 44/0, tui-smoke PASS). This document is the
-> external-reference validation ledger; it complements the regression gates.
+> Current head note (2026-11-29): core verification remains green (quick
+> 131/131 checks, physics 178/178, suite 117 total = 115 blocking + 2
+> diag-informational, full profile 407 checks / 405 passed / 2 xfailed /
+> 30 informational / 0 blocking failures, MFS 38/38 with 5 gated pass,
+> MGB 44/0, tui-smoke and `tui-shell-contract` PASS). Determinism CI covers
+> `{gcc, clang} × {-O0, -O2} × MPE_THREADS=1/4/8`. This document is the
+> external-reference validation ledger;
+> it complements the regression gates.
 
 How the engine's physics is checked against authority that is **not this
 project**. Added 2026-10-02. Companion to `ecosystem/mfs/docs/VALIDATION.md`,

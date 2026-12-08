@@ -73,6 +73,11 @@ typedef struct {
      * cannot extend the covering sphere. */
     int is_void;
     int active; /* 0 = deleted; every system skips inactive parts */
+    /* Authored per-part appearance (spec `colour`). has_colour = 0 means
+     * the renderer falls back to the parent body's colour, preserving the
+     * pre-authoring behaviour for weld/primitive-built composites. */
+    int has_colour;
+    vector3 colour;
 } composite_part;
 typedef struct physics_world {
     rigidbody *bodies;
@@ -105,6 +110,17 @@ typedef struct physics_world {
      * via mpe_world_cfg(world), never g_cfg directly, so two worlds
      * can hold different gravity/iters/slop. */
     mpe_config_t *cfg;
+    /* Non-NULL only while physics_world_step owns the tick. Points at a
+     * BY-VALUE snapshot of cfg, so mid-tick menu/module edits cannot change
+     * behaviour halfway through a step. Step-path helpers read this via
+     * mpe_world_step_cfg(); direct callers still get the live config. */
+    const mpe_config_t *step_cfg;
+    /* Experimental solver policies. Neither is a g_registry key: adding a
+     * registry row would consume an F11 RNG draw and move every pinned
+     * random value. Both default false, so shipped trajectories stay
+     * byte-identical until a caller explicitly opts in. */
+    bool warm_start_compression_policy;
+    bool angular_split_policy;
     /* MFS_131A: per-world warm-start cache. Heap-allocated in
      * physics_world_init (an inline array would be ~3 MB and would
      * overflow the stack of tests that declare worlds locally).
@@ -173,6 +189,18 @@ typedef struct physics_world {
      * truth for the readouts. Not simulation state. */
     int last_broadphase_pair_count;
     int last_manifold_count;
+    /* Opt-in buckling-guard retirement: deep-overlap sweeps stop after a
+     * stalled cross-tick penetration trace, so settled stacks stop paying
+     * 32 extra velocity sweeps every tick. Default off = shipped behavior. */
+    bool buckling_guard_cooldown_policy;
+    /* Opt-in relative-motion rolling resistance. Default false keeps the
+     * shipped absolute-spin law (vehicle baselines are calibrated to it);
+     * true opposes relative contact spin and keeps legacy damping for
+     * revolute-jointed internal contacts. */
+    bool rolling_relative_policy;
+    float buckling_guard_last_worst_penetration;
+    int buckling_guard_stall_ticks;
+    int last_buckling_guard_extra_sweeps;
     /* Manifold capacity (growable like bodies and contacts). */
     int manifold_capacity;
     /* TRUTH P0-3: per-body CCD remainder (dt - toi). Allocated mpe_max_bodies
@@ -235,11 +263,22 @@ typedef struct physics_world {
 } physics_world;
 void physics_world_init (physics_world *world);
 void physics_world_cleanup (physics_world *world);
-/* Phase-1: bind per-world config (NULL rebinds global g_cfg).
+/* Bind a per-world config (NULL rebinds global g_cfg).
  * Must be called after physics_world_init; safe any time (takes
- * effect next tick; step snapshots cfg at tick start). */
+ * effect next tick; step snapshots cfg at tick start).
+ *
+ * Lifetime/ownership: the pointer is borrowed, not copied. The config object
+ * must remain valid for as long as the world is bound to it (or until rebound).
+ * physics_world_step snapshots the bound config by value for the duration of a
+ * tick, so mutating the bound config does not tear a step, but freeing or
+ * moving the config while bound is undefined behavior. */
 void physics_world_set_config (physics_world *world, mpe_config_t *cfg);
 mpe_config_t *physics_world_get_config (physics_world *world);
+/* Opt-in experimental solver policies (see the world fields above). */
+void physics_world_set_warm_start_compression_policy (physics_world *world, bool enable);
+bool physics_world_get_warm_start_compression_policy (const physics_world *world);
+void physics_world_set_angular_split_policy (physics_world *world, bool enable);
+bool physics_world_get_angular_split_policy (const physics_world *world);
 /* Hot-path accessor: per-world cfg if bound, else global.
  * Never NULL after mpe_config_init() has run once. */
 static inline const mpe_config_t *mpe_world_cfg (const physics_world *world) {
@@ -250,6 +289,14 @@ static inline const mpe_config_t *mpe_world_cfg (const physics_world *world) {
     if (world && world -> cfg)
         return world -> cfg;
     return &g_cfg;
+}
+/* Config seen by helpers called from physics_world_step. A value snapshot is
+ * installed for the duration of the tick; outside a step this is exactly
+ * mpe_world_cfg(world). */
+static inline const mpe_config_t *mpe_world_step_cfg (const physics_world *world) {
+    if (world && world -> step_cfg)
+        return world -> step_cfg;
+    return mpe_world_cfg (world);
 } int physics_world_add_sphere (physics_world *world, float radius, float mass, vector3 position);
 int physics_world_add_cube (physics_world *world, vector3 position, vector3 half_extensions, float mass);
 int physics_world_add_cylinder (physics_world *world, float radius, float half_length, float mass,
@@ -270,6 +317,19 @@ int physics_world_add_custom (physics_world *world, int custom_shape, vector3 po
  * under the composed-inertia guard, so the authored tensor is never
  * regenerated from a type default. Returns the new body index, or -1. */
 int physics_world_add_composite (physics_world *world, const mig_part *parts, int count);
+/* Same spawn, with an optional per-part authored surface (friction /
+ * restitution / colour). `surfaces` may be NULL or a count-long array;
+ * NULL keeps the pre-authoring behaviour (per-type body defaults and the
+ * body colour). Malformed values fall back per field, never poison the
+ * pool. The plain add_composite above is the NULL wrapper. */
+int physics_world_add_composite_surfaced (physics_world *world, const mig_part *parts,
+                                          const mig_part_surface *surfaces, int count);
+/* The runtime per-composite part cap in force for this world:
+ * composite.max_parts clamped to [1, mpe_composite_max_parts], with a
+ * non-positive config falling back to the structural ceiling. Callers
+ * that must refuse BEFORE building an assembly (drag-weld) use this so
+ * they never truncate geometry. */
+int physics_world_composite_cap (const physics_world *world);
 /* MIG WP2 2.1 pool primitive (2.2's add_composite consumes it): append one
  * body's contiguous part slice, copying the first min(count, config
  * composite.max_parts) entries into the pool. Stored parts receive
@@ -296,6 +356,15 @@ typedef enum {
     mpe_hull_shape_icosa = 3,
     mpe_hull_shape_ellipsoid = 4
 } mpe_hull_shape_kind;
+/* Shared terminal/audit mapping: NULL / -1 for an unknown kind. */
+const char *mpe_hull_kind_name (mpe_hull_shape_kind kind);
+int mpe_hull_kind_from_name (const char *token);
+/* Shared display names for terminal/TUI/snapshot tables. `compact` selects
+ * the historical short GTK-terminal labels (sph/cyl); code selects the
+ * three-column live-TUI labels. Hull bodies use the catalog kind in all
+ * three styles instead of masquerading as cubes or printing `?`. */
+const char *mpe_object_type_name (const rigidbody *rigid_body, int compact);
+const char *mpe_object_type_code (const rigidbody *rigid_body);
 /* Spawn one hull body from a catalog shape. The mesh is built at the
  * canonical origin, measured with mig_hull_mesh_props at density 1, the
  * vertices are REBASED to the COM frame (engine invariant: position IS
@@ -326,6 +395,13 @@ bool physics_world_hull_floor_detect (physics_world *world, rigidbody *hull,
  * 2.6.4 SAT depths (MTD), so depth is the honest MTD but the contact
  * POINT is a documented approximation until the manifold brick. */
 bool mpe_hull_collide_sphere (rigidbody *hull, rigidbody *sphere, void *out, mpe_world_t *world);
+/* Hull vs cylinder. Canonical order (hull, cylinder); the dispatcher's
+ * swapped retry feeds the same canonical order to this handler. The finite
+ * cylinder is posed as a closed convex 16-gon prism SAT proxy; the depth is
+ * the honest hull/prism MTD and the single contact point is the cylinder
+ * support on the hull side (same documented point approximation as the
+ * other hull handlers). Refuses under composite.hull=0. */
+bool mpe_hull_collide_cylinder (rigidbody *hull, rigidbody *cylinder, void *out, mpe_world_t *world);
 bool mpe_hull_collide_cube (rigidbody *hull, rigidbody *cube, void *out, mpe_world_t *world);
 bool mpe_hull_collide_hull (rigidbody *a, rigidbody *b, void *out, mpe_world_t *world);
 void physics_world_clear (physics_world *world);
@@ -401,6 +477,13 @@ int mpe_shape_dispatch_all (physics_world *world, rigidbody *a, rigidbody *b,
 /* FIX-AUDIT-DESPOT: per-tick deterministic state hash for lockstep desync
  * detection (CRC32 over body pos/vel/orient/ids in index order; see
  * scene/scene_crc.c). NULL world hashes as 0. */
+/* Deterministic pool grain planner (testable policy helper). Returns 0 only
+ * for an empty/invalid range; otherwise writes chunk size and task count. */
+int mpe_pool_chunk_plan (int n, int threads, int chunked, int *chunk_size, int *tasks);
+/* Cross-tick buckling-guard retirement decision. Default-off callers pass
+ * policy=false and always run the shipped guard. */
+int mpe_buckling_guard_should_run (bool policy, bool any_awake, float worst_pen, float slop,
+                                   float *last_worst, int *stall_ticks, int max_stall);
 uint32_t physics_world_hash_state (const struct physics_world *world);
 /* R3-07: Add four static wall bodies around the playable area.
  * half_width and half_depth define the playable half-extents.

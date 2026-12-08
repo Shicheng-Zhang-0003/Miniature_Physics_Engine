@@ -238,6 +238,14 @@ void motor_update_load (motor *m, float wheel_angular_vel, float dt, float batte
  *
  * Now the estimate and its validity flag are set here, by the module that
  * reads them, and callers cannot get it wrong. */
+float motor_observer_alpha (float dt) {
+    const float canonical_dt = 1.0f / 60.0f;
+    const float tau = 5.0f / 60.0f;
+    if (!(dt > 0.0f) || !isfinite (dt)) { return 0.0f; }
+    /* Exact canonical constant: preserve every shipped 60 Hz trajectory bit. */
+    if (dt == canonical_dt) { return 1.0f / 6.0f; }
+    return dt / (tau + dt);
+}
 void motor_observe (motor *m, float wheel_angular_vel, float dt, float axle_inertia) {
     if (!m) { return; }
     /* w_prev is the PREVIOUS sample; the estimate is a difference against it,
@@ -278,7 +286,7 @@ void motor_observe (motor *m, float wheel_angular_vel, float dt, float axle_iner
      * converge through in ~5 ticks. The implicit solve consumes the
      * filtered value; the blocked-rotor gate below sees it too. */
     {
-        const float alpha = 1.0f / 6.0f;
+        const float alpha = motor_observer_alpha (dt);
         float prev = (isfinite (m -> load_torque_filt)) ? m -> load_torque_filt : 0.0f;
         m -> load_torque_filt = prev + alpha * (tau_l - prev);
         tau_l = m -> load_torque_filt;

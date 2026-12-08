@@ -111,4 +111,34 @@ cad_view_hit cad_view_pick_cylinder (cad_view_ray ray, vector3 center,
 int cad_view_ray_plane (cad_view_ray ray, vector3 point, vector3 normal,
                         vector3 *out);
 
+/* ---- Phase 2: standard views and navigation -------------------------
+ * These are pure camera transforms. They never touch a design or a
+ * world; the GTK window copies the returned camera into its own view
+ * state. Preset ids match cad_view_preset in cad_editor.h (0 ISO, 1
+ * front, 2 back, 3 left, 4 right, 5 top, 6 bottom). An unknown id
+ * falls back to ISO. Pitch is clamped to +-85 exactly as the window's
+ * existing free-look did, so the basis stays non-degenerate. */
+void cad_view_preset_angles (int preset, float *yaw_deg, float *pitch_deg);
+cad_view_camera cad_view_with_preset (cad_view_camera camera, int preset);
+
+/* Orbit about the camera TARGET (the CAD convention): yaw/pitch change,
+ * target and distance do not. The window's older free-look rotates
+ * about the EYE; both share the same angle basis, this one is the
+ * standard "turn the model" operation. */
+cad_view_camera cad_view_orbit (cad_view_camera camera, float d_yaw_deg,
+                                 float d_pitch_deg);
+
+/* Pan by a screen-space delta in NDC (x right, y UP). The target moves
+ * opposite the drag so the model follows the cursor; the scale is the
+ * half-height of the view frustum at the target depth. */
+cad_view_camera cad_view_pan_ndc (cad_view_camera camera, float ndc_dx,
+                                   float ndc_dy);
+
+/* Frame an oriented design AABB (lo..hi) with `margin` (> 0 scales the
+ * required distance). The center becomes the target; distance uses the
+ * SMALLER of the horizontal/vertical half-FOV so wide and tall windows
+ * both fit. Degenerate/invalid inputs keep the incoming camera. */
+cad_view_camera cad_view_fit_bounds (cad_view_camera camera, vector3 lo,
+                                      vector3 hi, float margin);
+
 #endif /* cad_view_math_h */
