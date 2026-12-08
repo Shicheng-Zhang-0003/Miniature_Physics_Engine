@@ -756,10 +756,10 @@ int mpe_t_mig_composite_stub (void) {
  *  - object_composite is the fifth value and every earlier value is stable;
  *  - a pool slice is contiguous, its parts carry per-body indices
  *    0..stored-1, and the source array is never mutated;
- *  - an over-cap assembly (20 parts against the P2 cap 16) stores the FIRST
- *    16 and counts exactly one mpe_clamp_composite_events substitute; a
- *    lowered config cap (4) clamps to 4; a foreign config cannot raise the
- *    frozen ceiling above 16;
+ *  - an over-cap assembly (20 parts against the shipped cap 16) stores the
+ *    FIRST 16 and counts exactly one mpe_clamp_composite_events substitute;
+ *    a lowered config cap (4) clamps to 4; a foreign config cannot raise
+ *    the stored ceiling above 64 (with 20 parts it stores all 20);
  *  - deleting a part sets active=0 and the slot is NOT reused (the next
  *    append continues the per-body index with first_index), until
  *    physics_world_clear — the only compaction point — resets the count
@@ -873,8 +873,8 @@ int mpe_t_mig_composite_pool (void) {
     MPE_CHECK (&t, w.composite_part_count == 0);
     MPE_CHECK (&t, w.composite_part_capacity == 0);
     if (t.failures == 0) {
-        printf ("[PASS] mig WP2.1: composite type + pool slice, per-body indices, inactive slots, cap 16 counted, clear compaction\n");
-        MPE_INFO ("pool: 20 requested -> 16 stored (1 clamp), second slice base 16, dead slot 2 preserved, cap-4 config -> 4, foreign cap 99 -> frozen 16, clear -> count 0/capacity %d",
+        printf ("[PASS] mig WP2.1: composite type + pool slice, per-body indices, inactive slots, default cap 16 counted, clear compaction\n");
+        MPE_INFO ("pool: 20 requested -> 16 stored (1 clamp), second slice base 16, dead slot 2 preserved, cap-4 config -> 4, foreign cap 99 -> stored 20 (ceiling 64), clear -> count 0/capacity %d",
                   cap_before);
     }
     mpe_test_end (&t);
@@ -1113,6 +1113,63 @@ int mpe_t_mig_composite_world (void) {
     if (t.failures == 0) {
         printf ("[PASS] mig WP2.2: world API composes one composite body with a COM-framed pool slice, cap over stored truth, authored-tensor guard\n");
         MPE_INFO ("dumbbell mass 4/Ixx 0.1/Iyy 1.1/bound 0.75, density cube 2 kg/I 1-3/bound 0.866, 20->16 stored mass 16 (1 clamp), cap 4->4, bad tail rejected, static/kinematic/sanitize keep tensor");
+    }
+    mpe_test_end (&t);
+    return t.failures;
+}
+
+/* WP7 7.0e cap settlement: the shipped default stays 16, but the schema's
+ * documented opt-in ceiling is 64 and that path must be REAL — every stored
+ * part enters the pool and contributes to mass/inertia, with no clamp event.
+ * `composite_part staged[16]` in add_composite made 17+ parts a stack write
+ * past the array (ASan stack-buffer-overflow; normal builds corrupted the
+ * adjacent config pointer), so this gates both the 17-part first-overflow
+ * case and the full 64-part ceiling. All parts are 1 kg, r=0.05 spheres on
+ * x = 0.05*i at y=20: COM = 0.05*(n-1)/2, bound = 0.05*(n-1)/2 + 0.05. */
+int mpe_t_mig_composite_cap64 (void) {
+    mpe_test_t t;
+    mpe_test_begin (&t, "mig_composite_cap64");
+    MPE_CHECK (&t, g_cfg.composite.max_parts == 16); /* shipped default */
+    mig_part parts [64];
+    memset (parts, 0, sizeof (parts));
+    for (int i = 0; i < 64; i++) {
+        parts [i].type = mig_part_sphere;
+        parts [i].radius = 0.05f;
+        parts [i].position = (vector3) {0.05f * (float) i, 20.0f, 0.0f};
+        parts [i].orientation = (vector4) {1.0f, 0.0f, 0.0f, 0.0f};
+        parts [i].mass_mode = mig_mass_mode_explicit;
+        parts [i].mass = 1.0f;
+    }
+    const int counts [2] = {17, 64};
+    for (int c = 0; c < 2; c++) {
+        const int n = counts [c];
+        physics_world w;
+        mpe_world_begin (&w);
+        mpe_config_t optin = g_cfg;
+        optin.composite.max_parts = 64;
+        physics_world_set_config (&w, &optin);
+        mpe_clamp_counters_reset ();
+        const int b = physics_world_add_composite (&w, parts, n);
+        MPE_CHECK (&t, b == 0 && w.body_count == 1);
+        if (b >= 0) {
+            const float com_x = 0.05f * (float) (n - 1) * 0.5f;
+            MPE_CHECK (&t, w.bodies [b].composite_part_count == n);
+            MPE_CHECK (&t, w.composite_part_count == n);
+            MPE_CHECK_NEAR (&t, w.bodies [b].mass, (float) n, 1e-6f, "opt-in cap composes every part");
+            MPE_CHECK_NEAR (&t, w.bodies [b].radius, com_x + 0.05f, 1e-6f, "opt-in cap bound over every part");
+            MPE_CHECK (&t, mpe_clamp_composite_total () == 0ul);
+            for (int i = 0; i < n; i++) {
+                MPE_CHECK (&t, w.composite_parts [i].part_index == i);
+                MPE_CHECK (&t, w.composite_parts [i].mass == 1.0f);
+                MPE_CHECK_NEAR (&t, w.composite_parts [i].local_position.x,
+                                0.05f * (float) i - com_x, 1e-6f, "stored part COM-framed");
+            }
+        }
+        physics_world_cleanup (&w);
+    }
+    if (t.failures == 0) {
+        printf ("[PASS] mig cap settlement: default 16, opt-in 64 stores all 17/64 parts with no clamp\n");
+        MPE_INFO ("17 and 64 parts -> pool/body counts 17/64, masses 17/64 kg, clamp events 0");
     }
     mpe_test_end (&t);
     return t.failures;
@@ -1873,7 +1930,13 @@ int mpe_t_mig_floor_ccd_composite (void) {
 static int mpe_mig_stack_scene (physics_world *w, int composite) {
     physics_world_init (w);
     constraint_pool_init (w);
-    mpe_config_t cfg = g_cfg;
+    /* The world keeps the caller's config POINTER for the whole lifetime, so
+     * this must outlive the helper's frame. A local used to leave w->cfg
+     * dangling (ASan stack-use-after-return on the first later step). Both
+     * scenes deliberately use identical values, so one thread-local copy is
+     * sufficient and avoids a heap allocation/free pair here. */
+    static _Thread_local mpe_config_t cfg;
+    cfg = g_cfg;
     cfg.world.gravity = -9.81f;
     cfg.world.drag = 0.0f;
     cfg.sleep.enable = 1; /* the F10 contract: resting contact MUST sleep */
@@ -2109,7 +2172,11 @@ static int mpe_mig_twins_body_equal (const rigidbody *a, const rigidbody *b) {
 static void mpe_mig_twins_scene (physics_world *w) {
     physics_world_init (w);
     constraint_pool_init (w);
-    mpe_config_t cfg = g_cfg;
+    /* The world retains the config POINTER, so this cannot be a helper
+     * local: the caller steps both returned worlds after this frame exits.
+     * Both twins use identical values, so one thread-local copy is enough. */
+    static _Thread_local mpe_config_t cfg;
+    cfg = g_cfg;
     cfg.world.gravity = -9.81f;
     cfg.world.drag = 0.0f;
     cfg.sleep.enable = 0; /* bitwise state includes sleep_timer; keep it frozen */
@@ -2560,10 +2627,65 @@ int mpe_t_mig_editor_roundtrip (void) {
         physics_world_cleanup (&wa);
         physics_world_cleanup (&wb);
     }
+    /* ---- size-probe contract + alloc helper on a legal worst-case spec ----
+     * 64 parts with every optional field authored is far larger than the
+     * 8 KiB buffers the terminal/TUI/editor callers used to pass. The
+     * contract says a too-small cap writes NOTHING and returns the need;
+     * mig_spec_emit_alloc must then return exactly those bytes. */
+    {
+        mig_spec big;
+        memset (&big, 0, sizeof (big));
+        snprintf (big.name, sizeof (big.name), "worst_case_64");
+        big.count = MIG_SPEC_MAX_PARTS;
+        for (int i = 0; i < big.count; i++) {
+            mig_spec_part *p = &big.parts [i];
+            p -> type = 0;
+            p -> radius = 1.2345678901234567;
+            p -> position_x = 0.1234567890123456 * (double) i;
+            p -> position_y = -0.9876543210987654;
+            p -> position_z = 3.141592653589793;
+            p -> orientation_w = 1.0;
+            p -> mass_mode = 0;
+            p -> mass = 1.2345678901234567;
+            p -> mu_s = 0.9876543210987654;
+            p -> mu_k = 0.8765432109876543;
+            p -> restitution = 0.7654321098765432;
+            p -> colour_r = 0.1234567890123456;
+            p -> colour_g = 0.2345678901234567;
+            p -> colour_b = 0.3456789012345678;
+            memset (p -> name, 'a', MIG_SPEC_NAME_LEN - 1);
+            p -> name [MIG_SPEC_NAME_LEN - 1] = '\0';
+            p -> has_dims = p -> has_pose = p -> has_mass = 1;
+            p -> has_material = p -> has_colour = p -> has_name = 1;
+        }
+        char tiny [16];
+        memset (tiny, 0x5A, sizeof (tiny));
+        const size_t need = mig_spec_emit_normalized (&big, tiny, sizeof (tiny));
+        MPE_CHECK (&t, need > sizeof (tiny));
+        MPE_CHECK (&t, need > 8192); /* the fixed caller buffers were too small */
+        int untouched = 1;
+        for (size_t i = 0; i < sizeof (tiny); i++) {
+            if ((unsigned char) tiny [i] != 0x5A) { untouched = 0; }
+        }
+        MPE_CHECK (&t, untouched);
+        char full [MIG_SPEC_EMIT_CAP];
+        const size_t nfull = mig_spec_emit_normalized (&big, full, sizeof (full));
+        MPE_CHECK (&t, nfull == need && nfull < sizeof (full));
+        size_t nalloc = 0;
+        char *alloc = mig_spec_emit_alloc (&big, &nalloc);
+        MPE_CHECK (&t, alloc != NULL && nalloc == need);
+        if (alloc) {
+            MPE_CHECK (&t, strlen (alloc) == need);
+            MPE_CHECK (&t, memcmp (alloc, full, need + 1) == 0);
+            free (alloc);
+        }
+        MPE_CHECK (&t, mig_spec_emit_alloc (NULL, NULL) == NULL);
+    }
     if (t.failures == 0) {
         printf ("[PASS] mig WP4 4.5: editor round-trip — save/load bitwise identity, "
                 "editor and terminal compose identical bodies, WP2 physics checks pass\n");
-        MPE_INFO ("spec: sphere+explicit+mass+colour, cube+density+material, cylinder+explicit");
+        MPE_INFO ("spec: sphere+explicit+mass+colour, cube+density+material, cylinder+explicit; "
+                  "64-part emit >8 KiB, small-cap writes nothing, alloc helper exact");
     }
     mpe_test_end (&t);
     return t.failures;

@@ -8,6 +8,153 @@
 #include <math.h>
 #include <stdint.h>
 #include "../core/simd_math.h"
+
+/* ------------------------------------------------------------------ *
+ * Opt-in EXACT finite-cylinder distance (analytic-support GJK).
+ *
+ * The shipped manifold paths below are deliberately conservative: they
+ * treat the cylinder as axle-segment + radius, i.e. a capsule with
+ * hemispherical ends. That is exact on the barrel but over-reports near
+ * the flat caps by up to one radius. The gate added here answers one
+ * question exactly — are the two finite SOLIDS separated? — using the
+ * support functions of the true cylinder (flat cap + circular rim) and
+ * the true OBB/other cylinder. A hit is only rejected when GJK proves
+ * positive surface separation; otherwise the original manifold code
+ * still supplies depths and contact points, so shipped dynamics are
+ * untouched until the opt-in is selected.
+ * ------------------------------------------------------------------ */
+typedef struct {
+    vector3 sa; /* support on A for direction d */
+    vector3 sb; /* support on B for direction -d */
+    vector3 w;  /* Minkowski difference sa - sb */
+} mpe_gjk_vertex;
+
+static vector3 mpe_gjk_unit (vector3 v, vector3 fallback) {
+    float l2 = vector3_length_squared (v);
+    if (!(l2 > 1e-18f)) { return fallback; }
+    return simd_scale (v, 1.0f / sqrtf (l2));
+}
+static vector3 mpe_cylinder_support (const rigidbody *c, vector3 d) {
+    vector3 a = mpe_gjk_unit (c -> cached_axes [0], (vector3) {1.0f, 0.0f, 0.0f});
+    float da = vector3_dot (a, d);
+    vector3 radial = simd_sub (d, simd_scale (a, da));
+    float rl2 = vector3_length_squared (radial);
+    vector3 rvec = vector3_zero ();
+    if (rl2 > 1e-18f) { rvec = simd_scale (radial, c -> radius / sqrtf (rl2)); }
+    return simd_add (simd_add (c -> position, simd_scale (a, (da >= 0.0f) ? c -> cylinder_half_length
+                                                                          : -c -> cylinder_half_length)), rvec);
+}
+static vector3 mpe_obb_support (const rigidbody *b, vector3 d) {
+    vector3 p = b -> position;
+    for (int i = 0; i < 3; i++) {
+        float ext = (i == 0) ? b -> half_extensions.x : (i == 1) ? b -> half_extensions.y : b -> half_extensions.z;
+        float s = (vector3_dot (b -> cached_axes [i], d) >= 0.0f) ? ext : -ext;
+        p = simd_add (p, simd_scale (b -> cached_axes [i], s));
+    }
+    return p;
+}
+static vector3 mpe_gjk_closest_line (vector3 a, vector3 b, float *w0, float *w1) {
+    vector3 ab = simd_sub (b, a);
+    float den = vector3_length_squared (ab);
+    float t = (den > 1e-18f) ? -vector3_dot (a, ab) / den : 0.0f;
+    if (t < 0.0f) { t = 0.0f; }
+    if (t > 1.0f) { t = 1.0f; }
+    *w0 = 1.0f - t;
+    *w1 = t;
+    return simd_add (a, simd_scale (ab, t));
+}
+/* Closest point on triangle ABC to the origin (Ericson, RTCD 5.1.5),
+ * returns the barycentric weights so support points can be recovered. */
+static vector3 mpe_gjk_closest_triangle (vector3 a, vector3 b, vector3 c, float w [3]) {
+    vector3 ab = simd_sub (b, a), ac = simd_sub (c, a);
+    vector3 ap = simd_scale (a, -1.0f);
+    float d1 = vector3_dot (ab, ap), d2 = vector3_dot (ac, ap);
+    if ((d1 <= 0.0f) && (d2 <= 0.0f)) { w [0] = 1.0f; w [1] = w [2] = 0.0f; return a; }
+    vector3 bp = simd_scale (b, -1.0f);
+    float d3 = vector3_dot (ab, bp), d4 = vector3_dot (ac, bp);
+    if ((d3 >= 0.0f) && (d4 <= d3)) { w [0] = w [2] = 0.0f; w [1] = 1.0f; return b; }
+    float vc = d1 * d4 - d3 * d2;
+    if ((vc <= 0.0f) && (d1 >= 0.0f) && (d3 <= 0.0f)) {
+        float t = (fabsf (d1 - d3) > 1e-18f) ? d1 / (d1 - d3) : 0.0f;
+        w [0] = 1.0f - t; w [1] = t; w [2] = 0.0f;
+        return simd_add (a, simd_scale (ab, t));
+    }
+    vector3 cp = simd_scale (c, -1.0f);
+    float d5 = vector3_dot (ab, cp), d6 = vector3_dot (ac, cp);
+    if ((d6 >= 0.0f) && (d5 <= d6)) { w [0] = w [1] = 0.0f; w [2] = 1.0f; return c; }
+    float vb = d5 * d2 - d1 * d6;
+    if ((vb <= 0.0f) && (d2 >= 0.0f) && (d6 <= 0.0f)) {
+        float t = (fabsf (d2 - d6) > 1e-18f) ? d2 / (d2 - d6) : 0.0f;
+        w [0] = 1.0f - t; w [1] = 0.0f; w [2] = t;
+        return simd_add (a, simd_scale (ac, t));
+    }
+    float va = d3 * d6 - d5 * d4;
+    if ((va <= 0.0f) && ((d4 - d3) >= 0.0f) && ((d5 - d6) >= 0.0f)) {
+        float den = (d4 - d3) + (d5 - d6);
+        float t = (fabsf (den) > 1e-18f) ? (d4 - d3) / den : 0.0f;
+        w [0] = 0.0f; w [1] = 1.0f - t; w [2] = t;
+        return simd_add (b, simd_scale (simd_sub (c, b), t));
+    }
+    float den = 1.0f / (va + vb + vc);
+    w [1] = vb * den;
+    w [2] = vc * den;
+    w [0] = 1.0f - w [1] - w [2];
+    return simd_add (a, simd_add (simd_scale (ab, w [1]), simd_scale (ac, w [2])));
+}
+/* Simplex is capped at 3 vertices: for two SEPARATED convex bodies the
+ * closest feature is a point/edge/face, never a tetrahedral interior.
+ * An approaching overlap drives |q| to zero and is reported as distance
+ * 0, after which the conservative manifold path owns the depth. */
+static float mpe_gjk_surface_distance (const rigidbody *a, bool a_is_cylinder,
+                                       const rigidbody *b, bool b_is_cylinder) {
+    mpe_gjk_vertex simp [3];
+    int count = 0;
+    vector3 d = simd_sub (b -> position, a -> position);
+    if (vector3_length_squared (d) < 1e-12f) { d = (vector3) {1.0f, 0.0f, 0.0f}; }
+    vector3 unit = mpe_gjk_unit (d, (vector3) {1.0f, 0.0f, 0.0f});
+    float best = INFINITY;
+    for (int it = 0; it < 48; it++) {
+        vector3 sa = a_is_cylinder ? mpe_cylinder_support (a, unit) : mpe_obb_support (a, unit);
+        vector3 sb = b_is_cylinder ? mpe_cylinder_support (b, simd_scale (unit, -1.0f))
+                                   : mpe_obb_support (b, simd_scale (unit, -1.0f));
+        mpe_gjk_vertex nv = {sa, sb, simd_sub (sa, sb)};
+        if (count == 3) { simp [0] = simp [1]; simp [1] = simp [2]; count = 2; }
+        simp [count++] = nv;
+        mpe_gjk_vertex kept [3];
+        float w [3] = {0.0f, 0.0f, 0.0f};
+        int used = count;
+        vector3 q;
+        if (count == 1) {
+            kept [0] = simp [0]; w [0] = 1.0f; q = simp [0].w;
+        } else if (count == 2) {
+            float w0, w1;
+            q = mpe_gjk_closest_line (simp [0].w, simp [1].w, &w0, &w1);
+            if (w0 <= 0.0f) { used = 1; kept [0] = simp [1]; w [1] = 1.0f; q = simp [1].w; }
+            else if (w1 <= 0.0f) { used = 1; kept [0] = simp [0]; w [0] = 1.0f; q = simp [0].w; }
+            else { kept [0] = simp [0]; kept [1] = simp [1]; w [0] = w0; w [1] = w1; }
+        } else {
+            q = mpe_gjk_closest_triangle (simp [0].w, simp [1].w, simp [2].w, w);
+            /* Pack only the vertices with non-zero barycentric weight. */
+            kept [0] = simp [0]; kept [1] = simp [1]; kept [2] = simp [2];
+            used = 3;
+            if (w [0] <= 0.0f) { kept [0] = simp [1]; kept [1] = simp [2]; w [0] = w [1]; w [1] = w [2]; used = 2; }
+            else if (w [1] <= 0.0f) { kept [1] = simp [2]; w [1] = w [2]; used = 2; }
+            else if (w [2] <= 0.0f) { used = 2; }
+        }
+        float dist = sqrtf (vector3_length_squared (q));
+        if (dist < 1e-5f) { return 0.0f; }
+        /* Lower bound from the newest support point: dot(W, d_hat), with
+         * d_hat pointing from the closest simplex point toward the origin. */
+        vector3 to_origin = simd_scale (q, -1.0f / dist);
+        float lower = vector3_dot (nv.w, to_origin);
+        if ((lower >= best - 1.0e-5f * (1.0f + best)) || (it == 47)) { return best; }
+        best = dist;
+        for (int i = 0; i < used; i++) { simp [i] = kept [i]; }
+        count = used;
+        unit = to_origin;
+    }
+    return best;
+}
 bool collision_static_plane_cylinder (rigidbody *plane_body, rigidbody *cyl, float plane_y,
                                       collision_data *collision_output_data, const mpe_config_t *cfg) {
     const mpe_config_t *C = cfg ? cfg : &g_cfg;
@@ -348,6 +495,13 @@ bool collision_cylinder_cube (rigidbody *cyl, rigidbody *cube, collision_data *o
     float r = cyl -> radius;
     float h = cyl -> cylinder_half_length;
     if ((r <= 0.0f) || (h <= 0.0f) || (!isfinite (r)) || (!isfinite (h))) { return false; }
+    if (C -> solver.exact_cylinder_sdf) {
+        /* Exact rejection first: the capsule path below can report a hit
+         * from a hemispherical end cap even when the flat finite cylinder
+         * is visibly clear of the box. */
+        float exact = mpe_gjk_surface_distance (cyl, true, cube, false);
+        if (exact > C -> solver.penetration_slop) { return false; }
+    }
     vector3 axis = cyl -> cached_axes [0];
     float axis_len_sq = vector3_length_squared (axis);
     if (axis_len_sq < 1e-8f) {
@@ -762,6 +916,13 @@ bool collision_cylinder_cylinder (rigidbody *cyl_a, rigidbody *cyl_b, collision_
     } float ha = cyl_a -> cylinder_half_length;
     float hb = cyl_b -> cylinder_half_length;
     float slop = C -> solver.penetration_slop;
+    if (C -> solver.exact_cylinder_sdf) {
+        /* Exact finite-solid rejection for arbitrary relative orientation.
+         * The segment-distance fallback below is a capsule bound; here a
+         * proven positive gap wins before any manifold is emitted. */
+        float exact = mpe_gjk_surface_distance (cyl_a, true, cyl_b, true);
+        if (exact > slop) { return false; }
+    }
     /* Coaxial / near-coaxial face-face vs barrel-side disambiguation.
      * TRUTH: pick the SHALLOWER penetration (first touch), not just any gap.
      * Face gap = axial_gap (faces interpenetrating axially). Side gap =

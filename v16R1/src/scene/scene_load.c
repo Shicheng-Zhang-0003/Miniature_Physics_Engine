@@ -5,6 +5,7 @@
 #include "scene_crc.h"
 #include "../core/physics_world.h"
 #include "../core/rigidbody.h"
+#include "../core/mig_hull.h"
 #include "../config/mpe_config.h"
 #include "../config/mpe_constants.h"
 #include "../physics/spring_joint_types.h"
@@ -15,6 +16,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
+/* Scene-codec-only version bump: mpe_constants.h is frozen for this brick. */
+#define MPE_SCENE_VERSION_HULL 203
 /* DESPOT-2026-09-26: legacy (<=v153) structs were written native-order.
  * This is LE-exact because scene_saving.c hard-fails compilation on
  * big-endian hosts (#error), so native == LE on every buildable target.
@@ -130,13 +133,46 @@ typedef struct {
     uint32_t owner_id;
     int part_count;   /* from the section; 0 = no usable slice yet */
     int has_parts;    /* section entry matched this envelope */
-    mig_part parts [16];
-    float fric_s [16], fric_k [16], rest_e [16]; /* per-part carry */
+    mig_part parts [mpe_composite_max_parts];
+    float fric_s [mpe_composite_max_parts], fric_k [mpe_composite_max_parts],
+          rest_e [mpe_composite_max_parts]; /* per-part carry */
     vector3 velocity, angular_velocity, colour;
     float restitution, friction_static, friction_kinetic, sleep_timer;
     uint32_t nice_value, object_generation;
     int is_static, is_kinematic, is_sleeping;
 } staged_composite;
+
+/* MIG hull persistence (scene v203): like composites, the envelope body
+ * record supplies dynamic state + identity while the hull section supplies
+ * the catalog kind and (s,h) stamps. The body is rebuilt at commit through
+ * physics_world_add_hull — mass/COM/inertia/radius are recomputed as engine
+ * truth. Pool slices are accepted for provenance but never used as geometry. */
+typedef struct {
+    uint32_t owner_id;
+    int kind;
+    float size_s, size_h;
+    int analytic;
+    float radius;
+    int vert_base, vert_count, face_base, face_count;
+    int has_record;
+    float mass;
+    vector3 position, velocity, angular_velocity, colour;
+    vector4 orientation;
+    float restitution, friction_static, friction_kinetic, sleep_timer;
+    uint32_t nice_value, object_generation;
+    int is_static, is_kinematic, is_sleeping;
+} staged_hull;
+
+static int scene_hull_expected_counts (int kind, int *verts, int *faces) {
+    switch (kind) {
+    case mpe_hull_shape_prism:      *verts = MIG_HULL_PRISM_VERTS;   *faces = MIG_HULL_PRISM_FACES;   return 1;
+    case mpe_hull_shape_pyr4:       *verts = MIG_HULL_PYR4_VERTS;    *faces = MIG_HULL_PYR4_FACES;    return 1;
+    case mpe_hull_shape_pyr3:       *verts = MIG_HULL_PYR3_VERTS;    *faces = MIG_HULL_PYR3_FACES;    return 1;
+    case mpe_hull_shape_icosa:      *verts = MIG_HULL_ICOSA_VERTS;   *faces = MIG_HULL_ICOSA_FACES;   return 1;
+    case mpe_hull_shape_ellipsoid:  *verts = MIG_HULL_ELL_VERTS;     *faces = MIG_HULL_ELL_FACES;     return 1;
+    default: return 0;
+    }
+}
 
 static int scene_loading_sectioned (FILE *f, uint32_t header_crc, int32_t version) {
     uint32_t crc = header_crc;
@@ -181,6 +217,30 @@ static int scene_loading_sectioned (FILE *f, uint32_t header_crc, int32_t versio
         return 0;
     }
     for (int i = 0; i < alloc_count; i++) { memset (&staged_comps [i], 0, sizeof (staged_composite)); }
+    /* MIG hull (v203): same ordinal mapping as composites; a v200-v202 file
+     * leaves these empty because type 5 is vetoed below. */
+    staged_hull *staged_hulls = NULL;
+    int staged_hull_count = 0;
+    int *staged_hull_index = NULL;
+    staged_hull_index = (int *) malloc ((size_t) alloc_count * sizeof (int));
+    if (!staged_hull_index) {
+        free (staged_bodies);
+        free (staged_ids);
+        free (staged_comp_index);
+        free (staged_comps);
+        return 0;
+    }
+    for (int i = 0; i < count; i++) { staged_hull_index [i] = -1; }
+    staged_hulls = (staged_hull *) malloc ((size_t) alloc_count * sizeof (staged_hull));
+    if (!staged_hulls) {
+        free (staged_bodies);
+        free (staged_ids);
+        free (staged_comp_index);
+        free (staged_comps);
+        free (staged_hull_index);
+        return 0;
+    }
+    for (int i = 0; i < alloc_count; i++) { memset (&staged_hulls [i], 0, sizeof (staged_hull)); }
     int body_ok = 1;
     for (int i = 0; (i < count) && body_ok; i++) {
         uint32_t type_u = 0, static_u = 0, id_u = 0, nice_u = 0, sleep_u = 0, kin_u = 0, gen_u = 0;
@@ -219,8 +279,11 @@ static int scene_loading_sectioned (FILE *f, uint32_t header_crc, int32_t versio
          * MIG WP3: v201 files also accept object_composite (4) — its
          * geometry lives in the composites section, the body is rebuilt
          * at commit. v200 keeps the stricter veto (its files never
-         * carried composites; a type 4 there is corruption). */
-        uint32_t max_type_u = (version >= 201) ? (uint32_t) object_composite : (uint32_t) object_custom;
+         * carried composites; a type 4 there is corruption). v203 adds
+         * object_hull (5); v202 and older still veto it as corruption. */
+        uint32_t max_type_u = (version >= MPE_SCENE_VERSION_HULL)
+            ? (uint32_t) object_hull
+            : ((version >= 201) ? (uint32_t) object_composite : (uint32_t) object_custom);
         if ((type_u > max_type_u) || (id_u == 0) || (gen_u == 0) || (static_u > 1u) || (sleep_u > 1u) ||
             (kin_u > 1u) || (nice_u > (uint32_t) INT_MAX) || (!isfinite (mass)) || (mass < 0.0f) ||
             (sleep_timer_f < 0.0f)) {
@@ -291,6 +354,33 @@ static int scene_loading_sectioned (FILE *f, uint32_t header_crc, int32_t versio
             sc -> is_sleeping = (sleep_u != 0);
             staged_comp_index [i] = staged_comp_count;
             staged_comp_count++;
+            staged_ids [i] = (int32_t) id_u;
+            staged_body_count++;
+            continue;
+        }
+        if (type == object_hull) {
+            /* v203: stage the ENVELOPE only. The hull section supplies kind
+             * + (s,h); the commit rebuilds through physics_world_add_hull so
+             * mass/COM/inertia/radius are engine truth, never file truth. */
+            staged_hull *sh = &staged_hulls [staged_hull_count];
+            sh -> owner_id = id_u;
+            sh -> mass = mass;
+            sh -> position = pos;
+            sh -> orientation = orient;
+            sh -> velocity = vel;
+            sh -> angular_velocity = ang;
+            sh -> colour = colour;
+            sh -> restitution = rest;
+            sh -> friction_static = fs;
+            sh -> friction_kinetic = fk;
+            sh -> sleep_timer = sleep_timer_f;
+            sh -> nice_value = nice_u;
+            sh -> object_generation = gen_u;
+            sh -> is_static = (static_u != 0);
+            sh -> is_kinematic = (kin_u != 0);
+            sh -> is_sleeping = (sleep_u != 0);
+            staged_hull_index [i] = staged_hull_count;
+            staged_hull_count++;
             staged_ids [i] = (int32_t) id_u;
             staged_body_count++;
             continue;
@@ -570,7 +660,10 @@ static int scene_loading_sectioned (FILE *f, uint32_t header_crc, int32_t versio
             /* Owner must be a staged composite body; a duplicate entry or
              * an over-cap slice is corruption (CRC passed, so this was
              * either hand-edited or written by a hostile build). */
-            if ((!sc) || (owner_u == 0) || (pc_u > 16u) || sc -> has_parts) { comps_ok = 0; break; }
+            if ((!sc) || (owner_u == 0) || (pc_u > (uint32_t) mpe_composite_max_parts) || sc -> has_parts) {
+                comps_ok = 0;
+                break;
+            }
             sc -> part_count = (int) pc_u;
             for (uint32_t pi = 0; comps_ok && (pi < pc_u); pi++) {
                 uint32_t pt_u = 0;
@@ -677,8 +770,69 @@ static int scene_loading_sectioned (FILE *f, uint32_t header_crc, int32_t versio
             if (comps_ok) { sc -> has_parts = 1; }
         }
     }
+    /* MIG hull persistence (v203): v200-v202 files end at the composites
+     * section (or earlier), so their EOF check stays byte-exact. Each hull
+     * record must match exactly one staged hull envelope; anything else is
+     * corruption and vetoes the whole file before the live scene is touched. */
+    int hulls_ok = comps_ok;
+    if (hulls_ok && (version >= MPE_SCENE_VERSION_HULL)) {
+        uint32_t hull_count_u = 0;
+        hulls_ok = hulls_ok && scene_r32 (f, &crc, &hull_count_u);
+        if (hulls_ok && (hull_count_u > (uint32_t) count)) { hulls_ok = 0; }
+        for (uint32_t hi = 0; hulls_ok && (hi < hull_count_u); hi++) {
+            uint32_t owner_u = 0, kind_u = 0, analytic_u = 0;
+            uint32_t vb_u = 0, vc_u = 0, fb_u = 0, fc_u = 0;
+            float s = 0.0f, h = 0.0f, radius = 0.0f;
+            hulls_ok = hulls_ok && scene_r32 (f, &crc, &owner_u);
+            hulls_ok = hulls_ok && scene_r32 (f, &crc, &kind_u);
+            hulls_ok = hulls_ok && scene_rfloat (f, &crc, &s);
+            hulls_ok = hulls_ok && scene_rfloat (f, &crc, &h);
+            hulls_ok = hulls_ok && scene_r32 (f, &crc, &analytic_u);
+            hulls_ok = hulls_ok && scene_rfloat (f, &crc, &radius);
+            hulls_ok = hulls_ok && scene_r32 (f, &crc, &vb_u);
+            hulls_ok = hulls_ok && scene_r32 (f, &crc, &vc_u);
+            hulls_ok = hulls_ok && scene_r32 (f, &crc, &fb_u);
+            hulls_ok = hulls_ok && scene_r32 (f, &crc, &fc_u);
+            if (!hulls_ok) { break; }
+            staged_hull *sh = NULL;
+            for (int si = 0; si < staged_hull_count; si++) {
+                if (staged_hulls [si].owner_id == owner_u) { sh = &staged_hulls [si]; break; }
+            }
+            if ((!sh) || (owner_u == 0) || sh -> has_record) { hulls_ok = 0; break; }
+            int expected_verts = 0, expected_faces = 0;
+            if ((kind_u > (uint32_t) mpe_hull_shape_ellipsoid) ||
+                (!scene_hull_expected_counts ((int) kind_u, &expected_verts, &expected_faces)) ||
+                (analytic_u > 1u) ||
+                (analytic_u != ((kind_u == (uint32_t) mpe_hull_shape_ellipsoid) ? 1u : 0u)) ||
+                (!isfinite (s)) || !(s > 0.0f) || (!isfinite (h)) ||
+                ((kind_u != (uint32_t) mpe_hull_shape_icosa) && !(h > 0.0f)) ||
+                (!isfinite (radius)) || (radius < 0.01f) || (radius > 100.0f) ||
+                (vb_u > (uint32_t) INT_MAX) || (vc_u > (uint32_t) INT_MAX) ||
+                (fb_u > (uint32_t) INT_MAX) || (fc_u > (uint32_t) INT_MAX) ||
+                (vc_u != (uint32_t) expected_verts) || (fc_u != (uint32_t) expected_faces) ||
+                ((long) vb_u + (long) vc_u > (long) INT_MAX) ||
+                ((long) fb_u + (long) fc_u > (long) INT_MAX) ||
+                (!isfinite (sh -> mass)) || (sh -> mass < 1e-4f) || (sh -> mass > 1e6f)) {
+                hulls_ok = 0;
+                break;
+            }
+            sh -> kind = (int) kind_u;
+            sh -> size_s = s;
+            sh -> size_h = h;
+            sh -> analytic = (int) analytic_u;
+            sh -> radius = radius;
+            sh -> vert_base = (int) vb_u;
+            sh -> vert_count = (int) vc_u;
+            sh -> face_base = (int) fb_u;
+            sh -> face_count = (int) fc_u;
+            sh -> has_record = 1;
+        }
+        /* Every staged hull envelope needs exactly one record; a missing
+         * record is as corrupt as a duplicate one. */
+        if (hulls_ok && (hull_count_u != (uint32_t) staged_hull_count)) { hulls_ok = 0; }
+    }
     /* Footer CRC over every preceding byte (read raw, then compare). */
-    int crc_ok = comps_ok;
+    int crc_ok = hulls_ok;
     unsigned char footer [4] = {0, 0, 0, 0};
     if (crc_ok) { crc_ok = (fread (footer, 1, 4, f) == 4); }
     if (crc_ok) {
@@ -715,6 +869,8 @@ static int scene_loading_sectioned (FILE *f, uint32_t header_crc, int32_t versio
         free (staged_ropes);
         free (staged_comps);
         free (staged_comp_index);
+        free (staged_hulls);
+        free (staged_hull_index);
         return 0;
     }
     /* Delay world-pool growth until the complete staged file has passed all
@@ -722,7 +878,27 @@ static int scene_loading_sectioned (FILE *f, uint32_t header_crc, int32_t versio
      * must not invalidate existing body pointers via realloc. */
     if (dropped_staged > 0) { fprintf (stderr, "[scene] v200 load: dropped %d dangling/invalid staged joint entries\n", dropped_staged); }
     physics_world *primary = physics_world_get_primary ();
-    if ((!primary) || (!scene_ensure_pool_capacity (count)) || (count > primary -> body_capacity)) {
+    /* A saved composite is legal up to the structural 64-part ceiling, but
+     * loading it into a world configured for fewer parts must veto the
+     * whole file, not silently truncate persisted geometry through the
+     * runtime clamp. Checked before pool growth and scene_clear so a
+     * rejected load leaves the live scene untouched. */
+    int comp_cap_ok = 1;
+    if (primary) {
+        const int part_cap = physics_world_composite_cap (primary);
+        for (int si = 0; si < staged_comp_count; si++) {
+            if ((staged_comps [si].has_parts) && (staged_comps [si].part_count > part_cap)) {
+                fprintf (stderr,
+                         "[scene] v201 load: composite id %u has %d parts, above the world cap %d; "
+                         "vetoing load (raise composite.max_parts)\n",
+                         (unsigned) staged_comps [si].owner_id, staged_comps [si].part_count, part_cap);
+                comp_cap_ok = 0;
+                break;
+            }
+        }
+    }
+    if ((!primary) || (!comp_cap_ok) || (!scene_ensure_pool_capacity (count)) ||
+        (count > primary -> body_capacity)) {
         free (staged_bodies);
         free (staged_ids);
         free (staged_springs);
@@ -733,6 +909,8 @@ static int scene_loading_sectioned (FILE *f, uint32_t header_crc, int32_t versio
         free (staged_ropes);
         free (staged_comps);
         free (staged_comp_index);
+        free (staged_hulls);
+        free (staged_hull_index);
         return 0;
     }
     /* --- Commit: clear scene AND joint pools, install staged data --- */
@@ -741,11 +919,11 @@ static int scene_loading_sectioned (FILE *f, uint32_t header_crc, int32_t versio
     scene_id_remap_reset ();
     contact_cache_clear (physics_world_get_primary ());
     joint_init_pool (physics_world_get_primary ());
-    /* Pass 1 (primitives, file order): composite ordinals are skipped —
-     * their bodies are rebuilt in pass 2 from the part slices. */
+    /* Pass 1 (primitives, file order): composite and hull ordinals are
+     * skipped — their bodies are rebuilt in passes 2 and 3. */
     int installed = 0;
     for (int i = 0; i < staged_body_count; i++) {
-        if (staged_comp_index [i] >= 0) { continue; } /* composite: pass 2 */
+        if ((staged_comp_index [i] >= 0) || (staged_hull_index [i] >= 0)) { continue; }
         int staged_cs = staged_bodies [i].custom_shape;
         (physics_world_get_primary () -> bodies) [installed] = staged_bodies [i];
         (physics_world_get_primary () -> bodies) [installed].body_index = installed;
@@ -824,6 +1002,57 @@ static int scene_loading_sectioned (FILE *f, uint32_t header_crc, int32_t versio
         fprintf (stderr, "[scene] v201 load: dropped %d composite body(s) at commit\n", composite_dropped);
         physics_world_bump_revision (physics_world_get_primary ());
     }
+    /* Pass 3 (v203): rebuild every hull through the public add_hull path —
+     * the saved kind + (s,h) stamps and mass/COM drive the catalog mesh, so
+     * inertia/radius come back as engine truth. Pool slices in the file are
+     * provenance only; a hostile radius/slice cannot inject geometry. Joint
+     * lambda/warm-start state is intentionally NOT carried across the save. */
+    int hull_dropped = 0;
+    for (int si = 0; si < staged_hull_count; si++) {
+        staged_hull *sh = &staged_hulls [si];
+        if (!sh -> has_record) {
+            fprintf (stderr, "[scene] v203 load: hull id %u has no section record; body dropped\n",
+                     (unsigned) sh -> owner_id);
+            hull_dropped++;
+            continue;
+        }
+        physics_world *hull_world = physics_world_get_primary ();
+        int new_index = physics_world_add_hull (hull_world, (mpe_hull_shape_kind) sh -> kind,
+                                                (double) sh -> size_s, (double) sh -> size_h,
+                                                sh -> mass, sh -> position);
+        if ((new_index < 0) || (new_index >= hull_world -> body_count)) {
+            fprintf (stderr, "[scene] v203 load: hull id %u rejected by add_hull; body dropped\n",
+                     (unsigned) sh -> owner_id);
+            hull_dropped++;
+            continue;
+        }
+        rigidbody *rb = &hull_world -> bodies [new_index];
+        rb -> velocity = sh -> velocity;
+        rb -> angular_velocity = sh -> angular_velocity;
+        rb -> orientation = vector4_normalisation (sh -> orientation);
+        rb -> colour = sh -> colour;
+        rb -> restitution = sh -> restitution;
+        rb -> friction_static = sh -> friction_static;
+        rb -> friction_kinetic = sh -> friction_kinetic;
+        rb -> nice_value = (int) sh -> nice_value;
+        if (sh -> is_static) { rigidbody_set_static (rb, true); } else { rigidbody_set_static (rb, false); }
+        if (sh -> is_kinematic) { rigidbody_set_kinematic (rb, true); }
+        if ((sh -> is_sleeping) && (!rb -> static_state) && (!rb -> kinematic)) {
+            rb -> is_sleeping = true;
+            rb -> sleep_timer = sh -> sleep_timer;
+            rb -> velocity = vector3_zero ();
+            rb -> angular_velocity = vector3_zero ();
+        }
+        rigidbody_sanitize (rb); /* must not renumber a preserved identity */
+        rb -> object_id = sh -> owner_id;
+        rb -> object_generation = sh -> object_generation;
+        rb -> body_index = new_index;
+        scene_note_loaded_id (sh -> owner_id);
+    }
+    if (hull_dropped > 0) {
+        fprintf (stderr, "[scene] v203 load: dropped %d hull body(s) at commit\n", hull_dropped);
+        physics_world_bump_revision (physics_world_get_primary ());
+    }
     /* DESPOT-2026-10-13: every commit return is checked. The old code ignored
      * spring/fixed/distance/rope returns (only rev/prism checked index>=0,
      * still silent), so a full pool silently dropped joints with return 1.
@@ -894,6 +1123,8 @@ static int scene_loading_sectioned (FILE *f, uint32_t header_crc, int32_t versio
     free (staged_ropes);
     free (staged_comps);
     free (staged_comp_index);
+    free (staged_hulls);
+    free (staged_hull_index);
     return 1;
 }
 int scene_loading (const char *file_source_path) {
@@ -927,11 +1158,12 @@ int scene_loading (const char *file_source_path) {
         return 0;
     } int32_t version = (int32_t) version_le;
     int32_t count = 0;
-    if ((version == 200) || (version == 201) || (version == 202)) {
+    if ((version == 200) || (version == 201) || (version == 202) || (version == MPE_SCENE_VERSION_HULL)) {
         /* v200 and v201 share the sectioned reader; 201 adds the
          * composite-bodies section and accepts type tag 4. 202 adds the
          * per-part is_void flag on composite part slices and void part
-         * types (void_sphere/cube/cylinder). */
+         * types (void_sphere/cube/cylinder). v203 adds the hull-bodies
+         * section and accepts type tag 5; older versions still veto it. */
         int sectioned_result = scene_loading_sectioned (f, header_crc, version);
         fclose (f);
         return sectioned_result;

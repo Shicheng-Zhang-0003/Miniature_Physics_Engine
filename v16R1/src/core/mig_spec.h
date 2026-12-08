@@ -15,14 +15,19 @@
  * and numeric validation only.
  */
 #include <stddef.h>
+#include "../config/mpe_constants.h"
 
-/* Hard ceiling for the in-spec part list — the P2 cap, mirrored here so
- * the parser can enforce "a file over the cap is REJECTED, not truncated"
- * without reaching into the config subsystem. The engine's real cap is
- * composite.max_parts; callers pass it in (default 64). */
-#define MIG_SPEC_MAX_PARTS 64
+/* Hard ceiling for the in-spec part list, taken from the structural
+ * constants manifest so the parser, CAD design and world pool cannot
+ * drift. The engine's runtime cap is composite.max_parts (default 16,
+ * ceiling 64); callers pass it in and the parser enforces "a file over
+ * the cap is REJECTED, not truncated". */
+#define MIG_SPEC_MAX_PARTS mpe_composite_max_parts
 #define MIG_SPEC_NAME_LEN 64
 #define MIG_SPEC_LINE_CAP 512
+/* Worst-case normalized text for a legal spec. UI callers must not guess
+ * an 8 KiB buffer: a legal 64-part file is far larger. */
+#define MIG_SPEC_EMIT_CAP (MIG_SPEC_MAX_PARTS * (MIG_SPEC_LINE_CAP + 64) + 512)
 
 /* One part's authored definition, exactly as the grammar allows. All
  * numeric fields are doubles internally (the float boundary is the
@@ -47,6 +52,10 @@ typedef struct {
     int has_colour;
     double mu_s, mu_k, restitution;
     double colour_r, colour_g, colour_b;
+    /* v2 amendment 2026-11-28 (WP8): optional per-part name tag.
+     * Absent in v1 files; emitter writes it only when authored. */
+    int has_name;
+    char name [MIG_SPEC_NAME_LEN];
 } mig_spec_part;
 
 typedef struct {
@@ -86,22 +95,32 @@ typedef enum {
     mig_spec_bad_mass = 23,      /* mass/density non-finite or <= 0 */
     mig_spec_bad_colour = 24,    /* colour not in [0,1] or wrong count */
     mig_spec_bad_number = 25,    /* unparsable numeric token */
-    mig_spec_trailing = 26       /* line > 512 bytes / trailing tokens on a statement */
+    mig_spec_trailing = 26,      /* line > 512 bytes / trailing tokens on a statement */
+    mig_spec_bad_part_name = 27, /* v2: part `name` outside [A-Za-z0-9_-], 1..63 bytes */
+    mig_spec_io = 28             /* file could not be opened for reading */
 } mig_spec_err;
 
 /* Parse file `path` into `out`, enforcing the part ceiling `max_parts`
- * (engine default 16). Returns mig_spec_ok on success; on any other
+ * (engine default 64). Returns mig_spec_ok on success; on any other
  * return value `out` is untouched (write-on-success). Line numbers and
  * offending tokens are reported through mpe_diag (source "mig_spec"). */
 int mig_spec_parse_file (const char *path, int max_parts, mig_spec *out);
 
 /* Emit the canonical normalized form of `spec` into `buf` (cap bytes,
  * NUL-terminated when cap > 0). Returns bytes written excluding NUL;
- * if cap is too small, returns the required size without writing.
+ * if cap is too small, returns the required size and writes nothing.
  * Normalized order: mig, frame (always emitted), then per part in index
  * order: part, dims, pose, material (only if authored), mass|density,
- * colour (only if authored); single spaces; shortest round-trip numbers.
- * Read + write must reproduce byte-identical output — gate 4.2 pins it. */
+ * name (v2, only if authored), colour (only if authored); single
+ * spaces; shortest round-trip numbers. Read + write must reproduce
+ * byte-identical output — gate 4.2 pins it. */
 size_t mig_spec_emit_normalized (const mig_spec *spec, char *buf, size_t cap);
+
+/* Probe-and-allocate convenience for display/save callers. Uses the
+ * size-probe contract (buf NULL, cap 0) and returns a malloc'd,
+ * NUL-terminated normalized text; *len_out receives the byte length
+ * excluding NUL. Returns NULL for a null/malformed spec or allocation
+ * failure. The caller frees the result. */
+char *mig_spec_emit_alloc (const mig_spec *spec, size_t *len_out);
 
 #endif /* mig_spec_h */

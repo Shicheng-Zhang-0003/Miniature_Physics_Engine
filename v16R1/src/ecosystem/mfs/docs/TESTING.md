@@ -4,7 +4,7 @@ What the suite contains, what each gate proves, and how to run it.
 
 ## Suite layout
 
-- **Unified suite** (`tests/mfs_suite_main.c` + `mfs_suite_a/b/c.c`, 37 gated
+- **Unified suite** (`tests/mfs_suite_main.c` + `mfs_suite_a/b/c.c`, 38 gated
   tests, registry with exact-name dispatch, config save/restore, NaN
   watchdog). This is what `build_tests.sh` runs and what the release gates
   count.
@@ -22,15 +22,16 @@ What the suite contains, what each gate proves, and how to run it.
   `tests/mfs_test_common.h` (tile slab top y=0, μ 1.0/0.8, e=0). Robot tests
   pin **128 solver iterations** (40:1 chassis/wheel mass ratio).
 
-## Current status (2026-11-09): 33/33, gated 5/0
+## Current status (2026-11-29): 38/38, gated 5/0
 
-2026-11-11 amendment: MIG WP5 5.1-5.4 landed four composite gates
+2026-11-29 amendment: MIG WP5 5.1-5.4 landed four composite gates
 (`composite_build`, `composite_toggle`, `composite_ab`,
-`composite_odometry`) — the unified registry is now 37 gates, all
-blocking (the four PASS at WP5 landing; `ftc_hotload` has a documented
+`composite_odometry`) and the `observer_alpha` substep gate landed with
+the 5/60 s observer time constant — the unified registry is now 38 gates,
+all blocking (the four PASS at WP5 landing; `ftc_hotload` has a documented
 pre-existing plugin-path failure that is CWD-dependent — green in the
 2026-11-09 status run, failing in the 2026-11-11 WP5 run). Layout
-section updated to 37.
+section updated to 38.
 
 All gates green at the 13.7:1 spawn default, including the new
 `thermal_137` (the first gate over the 150 °C motor ceiling — see its row
@@ -79,7 +80,7 @@ day; [DOCS-DRIFT] items are fixed in place. Historical status entries:
 | `select` | two worlds, two robots in the first | fresh attach reads −1; default 0 after first spawn; OOB selects fail −1 leaving stored untouched; second world independent; drive routed through the selection moves robot 1 (> 0.30 m) while robot 0 holds (< 0.20 m) — pins the terminal/gamepad controlled-robot routing |
 | `yaw_stability` | rotate=1.0 for 600 ticks, peak + end yaw, on both 26.9:1 and the 13.7:1 spawn default | peak < 8.0 rad/s and end < 7.5 (pre-fix: 11.07/10.81 — unbounded spin with ~zero passive decay + lift feedback; with the yaw-rate target controller, re-measured 2026-11-09 after the [STALE-YAW-ARM] fix: 26.9 peak/settled 5.72/5.10, 13.7 5.07/4.70 — full authority converges with LESS overshoot). See [YAW-HANDLING] |
 | `fleet_clear` | spawn robot + balls + bucket + BIOBUZZ pieces, clear, respawn; then wipe pool behind the fleet, step, respawn | direct API forgets count/selection/balls/scores/tips and respawn works (the "9 3 then one-robot-already" report); pre_step self-heal fires on a replaced pool and respawn works immediately |
-| `thermal_137` | Phase A: motor-level locked-rotor dyno at fixed 12.8 V, 900 ticks (observer handshake as in `stall_endpoint` phase 2); Phase B: brake dyno — 60 N opposing force on the live chassis, full command, 600 ticks | Phase A: 150 °C ceiling reached (measured tick 803) AND derating active (current 9.20 → 6.58 A, torque 1.312 of 1.834 N·m); stall clamp never exceeded. Phase B: finite, 20 A fuse untripped (measured 9.46 A), bus sag present (measured 12.232 V vs 12.8 OCV), wheels heated (measured 81.3 °C) but ceiling not pinned (2026-11-09, [THERMAL-137]: equal thrust at 13.7:1 draws 2.03× current and ~4.1× heat vs 26.9:1 — the ceiling is load-bearing for the first time) |
+| `thermal_137` | Phase A: motor-level locked-rotor dyno at fixed 12.8 V, 900 ticks (observer handshake as in `stall_endpoint` phase 2); Phase B: brake dyno — 50 N opposing force on the live chassis, full command, 600 ticks | Phase A: 150 °C ceiling reached (measured tick 803) AND derating active (current 9.20 → 6.58 A, torque 1.312 of 1.834 N·m); stall clamp never exceeded. Phase B: finite, 20 A fuse untripped (measured 11.60 A), bus sag present (measured 12.104 V vs 12.8 OCV), wheels heated (measured 67.4 °C) but ceiling not pinned (2026-11-09, [THERMAL-137]: equal thrust at 13.7:1 draws 2.03× current and ~4.1× heat vs 26.9:1 — the ceiling is load-bearing for the first time; 2026-11-28: brake recalibrated from 60 N to 50 N after the post-solve phantom infinite floor was gated off) |
 | `shoot_power` | same muzzle, fire at power 1.0 / 0.7 / 0.4, fly 180 ticks each | exit speeds scale exactly (9.0 / 6.3 / 3.6 m/s); ranges order 14.2 > 9.1 > 4.7 m; full-power path bit-identical (bucket calibration depends on it) |
 | `hive_shot` | robot at a legal wall-adjacent spot, aimed lob (0.65 power, 70 deg), 300 ticks | ball rests INSIDE the red up-cell (cell census 1/0) + last-shot params recorded (the "only undersides" report: stock 50-degree muzzle provably cannot reach the 1.5 m mouths from legal spots at any power) |
 

@@ -16,10 +16,9 @@
 #include "microvim.h"
 #include "mig_editor.h"
 const char *term_object_type_name (rigidbody *rigid_body) {
-    if (!rigid_body) { return "?"; }
-    if (rigid_body -> type == object_sphere) { return "sph"; }
-    if (rigid_body -> type == object_cylinder) { return "cyl"; }
-    return "cube";
+    /* Terminal hull parity: all display surfaces share the core mapping so
+     * the five catalog hulls cannot masquerade as cubes in ls/cat/find. */
+    return mpe_object_type_name (rigid_body, 1);
 } /* Single source of truth for the spawn-gun type label (sphere/cube/
  * cylinder + the five catalog hulls — MIG WP2.6 spawn-menu — then the
  * SAVED MIG/CAD specs in spec-store order, MIG WP4 4.6p; the label is
@@ -170,6 +169,17 @@ void term_print_spawner (void) {
 } /* ------------------------------------------------------------------ */
 /* Scene mutation helpers                                              */
 /* ------------------------------------------------------------------ */
+/* Shared post-spawn dressing: identical for primitive and hull touches. */
+static void term_dress_created_object (int created_index) {
+    rigidbody *body = &(physics_world_get_primary () -> bodies) [created_index];
+    body -> friction_static = g_cfg.spawner.friction_s;
+    body -> friction_kinetic = g_cfg.spawner.friction_k;
+    body -> velocity = vector3_zero ();
+    body -> angular_velocity = vector3_zero ();
+    body -> colour = (vector3) {0.35f + 0.65f * ((float) ((created_index + 0) % 3) / 2.0f),
+                                0.35f + 0.65f * ((float) ((created_index + 1) % 3) / 2.0f),
+                                0.35f + 0.65f * ((float) ((created_index + 2) % 3) / 2.0f)};
+}
 int term_create_object (object_type spawn_type) {
     int created_index = -1;
     if (spawn_type == object_sphere) {
@@ -194,14 +204,26 @@ int term_create_object (object_type spawn_type) {
     if (created_index < 0) {
         term_err ("mpe: touch: cannot create object (scene full?)\n");
         return -1;
-    } (physics_world_get_primary () -> bodies) [created_index].friction_static = g_cfg.spawner.friction_s;
-    (physics_world_get_primary () -> bodies) [created_index].friction_kinetic = g_cfg.spawner.friction_k;
-    (physics_world_get_primary () -> bodies) [created_index].velocity = vector3_zero ();
-    (physics_world_get_primary () -> bodies) [created_index].angular_velocity = vector3_zero ();
-    (physics_world_get_primary () -> bodies) [created_index].colour =
-        (vector3) {0.35f + 0.65f * ((float) ((created_index + 0) % 3) / 2.0f),
-                  0.35f + 0.65f * ((float) ((created_index + 1) % 3) / 2.0f),
-                  0.35f + 0.65f * ((float) ((created_index + 2) % 3) / 2.0f)};
+    } term_dress_created_object (created_index);
+    return created_index;
+}
+/* Terminal hull parity: `touch prism|pyr4|pyr3|icosa|ell` uses the same
+ * spawner knobs as the GUI hull menu (hull_size/hull_height, ell_height
+ * for the ellipsoid, hull_mass) and the same camera-forward reach. */
+int term_create_hull (mpe_hull_shape_kind kind) {
+    physics_world *world = physics_world_get_primary ();
+    if (!world) { return -1; }
+    const float s = g_cfg.spawner.hull_size;
+    const float h = (kind == mpe_hull_shape_ellipsoid) ? g_cfg.spawner.ell_height
+                                                       : g_cfg.spawner.hull_height;
+    const float reach = fmaxf (s, h) + 1.0f;
+    vector3 spawn_position = vector3_addition (
+        main_camera_fov.position, vector3_scaling (main_camera_fov.forward_vector, reach));
+    int created_index = physics_world_add_hull (world, kind, s, h, g_cfg.spawner.hull_mass, spawn_position);
+    if (created_index < 0) {
+        term_err ("mpe: touch: cannot create hull (size/mass window or pool full?)\n");
+        return -1;
+    } term_dress_created_object (created_index);
     return created_index;
 }
 int term_duplicate_object (int source_index) {
@@ -214,6 +236,13 @@ int term_duplicate_object (int source_index) {
          * spawning the wrong shape with axle dims as box extents). */
         created_index =
             scene_add_cylinder (snapshot.radius, snapshot.cylinder_half_length, snapshot.mass, copy_position);
+    } else if (snapshot.type == object_hull) {
+        /* Hulls duplicate from their stored catalog kind and (s, h)
+         * stamps — the same canonical inputs add_hull used to build the
+         * original mesh — never from an invented box approximation. */
+        created_index = physics_world_add_hull (physics_world_get_primary (),
+            (mpe_hull_shape_kind) snapshot.hull_kind, snapshot.hull_size_s,
+            snapshot.hull_size_h, snapshot.mass, copy_position);
     } else { created_index = scene_add_cube (copy_position, snapshot.half_extensions, snapshot.mass); }
     if (created_index < 0) {
         term_err ("mpe: cp: cannot duplicate object (scene full?)\n");
@@ -344,7 +373,7 @@ void mig_edit_on_exit (void) {
     char n [16];
     snprintf (path, sizeof (path), "./%s.spec", mig_edit_spec_name);
     mig_spec spec;
-    int rc = mig_spec_parse_file (path, 16, &spec);
+    int rc = mig_spec_parse_file (path, MIG_SPEC_MAX_PARTS, &spec);
     if (rc != mig_spec_ok) {
         term_err ("mpe: mig edit: saved spec rejected (code ");
         snprintf (n, sizeof (n), "%d", rc);
@@ -372,7 +401,7 @@ void cmd_mig (int argc, char **argv) {
     if (term_str_eq (argv [1], "load")) {
         if (argc < 3) { term_err ("mpe: mig load: missing <file>\n"); return; }
         mig_spec spec;
-        int rc = mig_spec_parse_file (argv [2], 16, &spec);
+        int rc = mig_spec_parse_file (argv [2], MIG_SPEC_MAX_PARTS, &spec);
         if (rc != mig_spec_ok) {
             term_err ("mpe: mig load: spec rejected (code ");
             char n [16];
@@ -396,23 +425,27 @@ void cmd_mig (int argc, char **argv) {
         if (argc < 3) { term_err ("mpe: mig show: missing <name>\n"); return; }
         int idx = mig_spec_store_find (argv [2]);
         if (idx < 0) { term_err ("mpe: mig show: no such spec\n"); return; }
-        char buf [8192];
-        size_t n = mig_spec_emit_normalized (&mig_spec_store [idx].spec, buf, sizeof (buf));
+        size_t n = 0;
+        char *buf = mig_spec_emit_alloc (&mig_spec_store [idx].spec, &n);
+        if (!buf) { term_err ("mpe: mig show: failed to emit spec\n"); return; }
         term_out (buf);
         if (n > 0 && buf [n - 1] != '\n') { term_out ("\n"); }
+        free (buf);
     } else if (term_str_eq (argv [1], "save")) {
         if (argc < 3) { term_err ("mpe: mig save: missing <name>\n"); return; }
         int idx = mig_spec_store_find (argv [2]);
         if (idx < 0) { term_err ("mpe: mig save: no such spec\n"); return; }
         char path [512];
         snprintf (path, sizeof (path), "./%s.spec", argv [2]);
-        char buf [8192];
-        size_t n = mig_spec_emit_normalized (&mig_spec_store [idx].spec, buf, sizeof (buf));
+        size_t n = 0;
+        char *buf = mig_spec_emit_alloc (&mig_spec_store [idx].spec, &n);
+        if (!buf) { term_err ("mpe: mig save: failed to emit spec\n"); return; }
         FILE *f = fopen (path, "w");
-        if (!f) { term_err ("mpe: mig save: cannot open ");
+        if (!f) { free (buf); term_err ("mpe: mig save: cannot open ");
             term_err (path); term_err ("\n"); return; }
         fwrite (buf, 1, n, f);
         fclose (f);
+        free (buf);
         term_ok ("saved spec ");
         term_out (argv [2]);
         term_out (" -> ");
@@ -437,10 +470,12 @@ void cmd_mig (int argc, char **argv) {
         /* Write the spec to a .spec file for the editor to open */
         char path [512];
         snprintf (path, sizeof (path), "./%s.spec", argv [2]);
-        char buf [8192];
-        size_t n = mig_spec_emit_normalized (&mig_spec_store [idx].spec, buf, sizeof (buf));
+        size_t n = 0;
+        char *buf = mig_spec_emit_alloc (&mig_spec_store [idx].spec, &n);
+        if (!buf) { term_err ("mpe: mig edit: failed to emit spec\n"); return; }
         FILE *f = fopen (path, "w");
         if (!f) {
+            free (buf);
             term_err ("mpe: mig edit: cannot write ");
             term_err (path);
             term_err ("\n");
@@ -448,6 +483,7 @@ void cmd_mig (int argc, char **argv) {
         }
         fwrite (buf, 1, n, f);
         fclose (f);
+        free (buf);
         mig_edit_in_progress = true;
         snprintf (mig_edit_spec_name, sizeof (mig_edit_spec_name), "%s", argv [2]);
         microvim_open (path);

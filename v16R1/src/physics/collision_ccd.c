@@ -291,6 +291,27 @@ static float ccd_sphere_sweep_toi (vector3 dp, vector3 dv, float radius, float d
     if (!(toi < (double) dt)) { return -1.0f; }
     return (float) toi;
 }
+/* Opt-in conservative rotation-only guard. A zero-linear-velocity body has
+ * no sphere-sweep root even when its own spin sweeps a surface through an
+ * obstacle. `tip = |ω|·bounding_radius·dt` is the maximum surface travel in
+ * one tick; if the true gap is smaller, an early clamp at gap/tip is a
+ * conservative (never late) bound. Default-off keeps shipped TOIs pinned. */
+static float ccd_tip_travel (const rigidbody *b, float dt) {
+    if ((!b) || (!(dt > 0.0f))) { return 0.0f; }
+    float w = vector3_length (b -> angular_velocity);
+    float r = broadphase_bounding_radius ((rigidbody *) b);
+    if ((!isfinite (w)) || (!isfinite (r)) || (w <= 0.0f) || (r <= 0.0f)) { return 0.0f; }
+    return w * r * dt;
+}
+static bool ccd_rotation_gap_toi (vector3 dp, float radius, float tip, float dt, float *toi_out) {
+    if ((tip <= 0.0f) || (!isfinite (tip)) || (!toi_out)) { return false; }
+    float gap = vector3_length (dp) - radius;
+    if (!(gap > 0.0f) || !(gap < tip)) { return false; }
+    float t = dt * (gap / tip);
+    if (!(t > 0.0f) || !(t < dt)) { return false; }
+    *toi_out = t;
+    return true;
+}
 /* Phase 1 of the symmetric two-phase CCD sweep: pure time-of-impact search
  * over bodies [start, end). Reads every body's tick-start pose and velocity;
  * writes ONLY its own output slots (best_tois_out, hit_flags_out). No body
@@ -325,6 +346,8 @@ static int ccd_toi_range_internal (const physics_world *world, rigidbody *bodies
         float ang_speed = vector3_length (mover -> angular_velocity);
         float bound_r = broadphase_bounding_radius (mover);
         if ((!isfinite (bound_r)) || (bound_r < 0.0f)) { bound_r = 0.0f; }
+        const bool rotation_guard = C -> solver.ccd_rotation_guard ? true : false;
+        const float mover_tip = rotation_guard ? ccd_tip_travel (mover, dt) : 0.0f;
         float sweep_speed = lin_speed + ang_speed * bound_r;
         if (sweep_speed <= 0.0001f) { continue; }
         float thickness = ccd_min_thickness_world (world, mover);
@@ -427,10 +450,19 @@ static int ccd_toi_range_internal (const physics_world *world, rigidbody *bodies
                         (mover -> type == object_sphere) ? mover -> radius : broadphase_bounding_radius (mover);
                     float other_radius =
                         (other -> type == object_sphere) ? other -> radius : broadphase_bounding_radius (other);
-                    float toi = ccd_sphere_sweep_toi (dp, dv, mover_radius + other_radius, dt);
+                    float radius_sum = mover_radius + other_radius;
+                    float toi = ccd_sphere_sweep_toi (dp, dv, radius_sum, dt);
                     if ((toi > 0.0f) && (toi < best_toi)) {
                         best_toi = toi;
                         hit = true;
+                    }
+                    if (rotation_guard) {
+                        float rot_toi;
+                        if (ccd_rotation_gap_toi (dp, radius_sum, mover_tip + ccd_tip_travel (other, dt), dt, &rot_toi) &&
+                            (rot_toi < best_toi)) {
+                            best_toi = rot_toi;
+                            hit = true;
+                        }
                     }
                 } else if (other -> type == object_cylinder) {
                     if (mover -> type == object_sphere) {
@@ -475,16 +507,35 @@ static int ccd_toi_range_internal (const physics_world *world, rigidbody *bodies
                             best_toi = best_cyl_toi;
                             hit = true;
                         }
+                        if (rotation_guard) {
+                            float rot_toi;
+                            if (ccd_rotation_gap_toi (simd_sub (other -> position, mover -> position), rr,
+                                                      mover_tip + ccd_tip_travel (other, dt), dt, &rot_toi) &&
+                                (rot_toi < best_toi)) {
+                                best_toi = rot_toi;
+                                hit = true;
+                            }
+                        }
                     } else {
                         /* Cylinder vs cylinder: bounding-sphere conservative. */
                         vector3 dp = simd_sub (other -> position, mover -> position);
                         vector3 dv = simd_sub (other_v, mover -> velocity);
                         float mover_radius = broadphase_bounding_radius (mover);
                         float other_radius = broadphase_bounding_radius (other);
-                        float toi = ccd_sphere_sweep_toi (dp, dv, mover_radius + other_radius, dt);
+                        float radius_sum = mover_radius + other_radius;
+                        float toi = ccd_sphere_sweep_toi (dp, dv, radius_sum, dt);
                         if ((toi > 0.0f) && (toi < best_toi)) {
                             best_toi = toi;
                             hit = true;
+                        }
+                        if (rotation_guard) {
+                            float rot_toi;
+                            if (ccd_rotation_gap_toi (dp, radius_sum, mover_tip + ccd_tip_travel (other, dt), dt,
+                                                      &rot_toi) &&
+                                (rot_toi < best_toi)) {
+                                best_toi = rot_toi;
+                                hit = true;
+                            }
                         }
                     }
                 } else if (other -> type == object_cube) {
@@ -516,6 +567,17 @@ static int ccd_toi_range_internal (const physics_world *world, rigidbody *bodies
                     if ((!miss) && (tmin > 0.0f) && (tmin < best_toi)) {
                         best_toi = tmin;
                         hit = true;
+                    }
+                    if (rotation_guard) {
+                        /* Conservative bounding-sphere gap to the box; the
+                         * slab sweep above remains the exact linear path. */
+                        float rot_toi;
+                        if (ccd_rotation_gap_toi (rel, broadphase_bounding_radius (other) + sr,
+                                                  mover_tip + ccd_tip_travel (other, dt), dt, &rot_toi) &&
+                            (rot_toi < best_toi)) {
+                            best_toi = rot_toi;
+                            hit = true;
+                        }
                     }
                 }
             }
@@ -629,28 +691,42 @@ int collision_ccd_sweep_clamp_range (rigidbody *bodies, int body_count, int star
                                      float *time_remaining_out, float *best_tois_out,
                                      unsigned char *hit_flags_out) {
     if ((!bodies) || (body_count <= 0) || (start < 0) || (end > body_count) || (start >= end) ||
-        (!(dt > 0.0f)) || !isfinite (dt) || !C || !best_tois_out || !hit_flags_out) {
+        (!(dt > 0.0f)) || !isfinite (dt) || !best_tois_out || !hit_flags_out) {
         return 0;
     }
+    if (!C) { C = &g_cfg; }
     collision_ccd_toi_range (bodies, body_count, start, end, dt, C, best_tois_out, hit_flags_out);
-    if (!record_remainder) {
-        if (time_remaining_out) {
-            for (int i = start; i < end; i++) { time_remaining_out [i] = dt; }
-        }
-        return 0;
+    /* record_remainder controls caller-visible output only, never whether the
+     * documented sweep-clamp actually applies its clamps. */
+    float *remainder_out = time_remaining_out;
+    bool remainder_heap = false;
+    if (!record_remainder || !remainder_out) {
+        remainder_out = (float *) malloc ((size_t) body_count * sizeof (float));
+        if (!remainder_out) { return 0; }
+        remainder_heap = true;
     }
-    return collision_ccd_apply_range (bodies, body_count, start, end, dt, C, time_remaining_out,
-                                      best_tois_out, hit_flags_out);
+    int clamped = collision_ccd_apply_range (bodies, body_count, start, end, dt, C, remainder_out,
+                                             best_tois_out, hit_flags_out);
+    if (remainder_heap) { free (remainder_out); }
+    return clamped;
 }
 static int ccd_sweep_clamp_full_impl (const physics_world *world, rigidbody *bodies, int body_count,
                                       float dt, float *time_remaining_out, const mpe_config_t *cfg,
                                       float *best_tois_out, unsigned char *hit_flags_out) {
     if ((!bodies) || (body_count <= 0) || (!(dt > 0.0f)) || !isfinite (dt)) { return 0; }
-    /* TRUTH: low-memory NULL path must NOT pre-move. Degraded mode: discrete only. */
-    bool record_remainder = (time_remaining_out != NULL);
-    if (time_remaining_out) {
-        for (int k = 0; k < body_count; k++) { time_remaining_out [k] = dt; }
+    /* Contract (collision_mechanics.h:330-342): NULL cfg means global config.
+     * The old early rejection made the documented 3-argument API a no-op. */
+    if (!cfg) { cfg = &g_cfg; }
+    /* Remainder bookkeeping is internal, not an opt-in for clamping. Callers
+     * that do not request it get a heap scratch array for this tick. */
+    float *remainder_out = time_remaining_out;
+    bool remainder_heap = false;
+    if (!remainder_out) {
+        remainder_out = (float *) malloc ((size_t) body_count * sizeof (float));
+        if (!remainder_out) { return 0; }
+        remainder_heap = true;
     }
+    for (int k = 0; k < body_count; k++) { remainder_out [k] = dt; }
     /* No global obstacle margin: each body's CCD sweep uses only its own
      * motion (linear + tip speed). A global max tip speed over all bodies
      * perturbed pairs that never touch an obstacle (tank pivots, odometry
@@ -669,6 +745,7 @@ static int ccd_sweep_clamp_full_impl (const physics_world *world, rigidbody *bod
         if (!best_tois || !hit_flags) {
             free (best_tois);
             free (hit_flags);
+            if (remainder_heap) { free (remainder_out); }
             return 0;
         }
     }
@@ -678,17 +755,14 @@ static int ccd_sweep_clamp_full_impl (const physics_world *world, rigidbody *bod
      * at contact instead of the first-clamped body hiding the second's TOI
      * from an interleaved pass. */
     ccd_toi_range_internal (world, bodies, body_count, 0, body_count, dt, cfg, best_tois, hit_flags);
-    int clamped = 0;
-    if (record_remainder) {
-        clamped = collision_ccd_apply_range (bodies, body_count, 0, body_count, dt, cfg,
-                                             time_remaining_out, best_tois, hit_flags);
-    } else if (time_remaining_out) {
-        for (int k = 0; k < body_count; k++) { time_remaining_out [k] = dt; }
-    }
+    int clamped = collision_ccd_apply_range (bodies, body_count, 0, body_count, dt, cfg,
+                                             remainder_out, best_tois, hit_flags);
     if (use_heap) {
         free (best_tois);
         free (hit_flags);
-    } return clamped;
+    }
+    if (remainder_heap) { free (remainder_out); }
+    return clamped;
 }
 int collision_ccd_sweep_clamp_full (rigidbody *bodies, int body_count, float dt, float *time_remaining_out,
                                     const mpe_config_t *cfg, float *best_tois_out, unsigned char *hit_flags_out) {
@@ -698,7 +772,9 @@ int collision_ccd_sweep_clamp_full (rigidbody *bodies, int body_count, float dt,
 int collision_ccd_sweep_clamp (rigidbody *bodies, int body_count, float dt) {return collision_ccd_sweep_clamp_full (bodies, body_count, dt, NULL, NULL, NULL, NULL);}
 int collision_ccd_sweep_clamp_world (struct physics_world *world, float dt) {
     if (!world || !world -> bodies || world -> body_count <= 0) { return 0; }
-    const mpe_config_t *C = world -> cfg ? world -> cfg : &g_cfg;
+    /* Step callers publish a by-value config snapshot on the world; direct
+     * callers get the live world/global config exactly as before. */
+    const mpe_config_t *C = mpe_world_step_cfg (world);
     return ccd_sweep_clamp_full_impl (world, world -> bodies, world -> body_count, dt,
                                       world -> ccd_time_remaining, C,
                                       world -> ccd_best_tois, world -> ccd_hit_flags);

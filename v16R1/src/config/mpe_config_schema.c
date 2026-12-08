@@ -1,5 +1,6 @@
 /* MPE_TASK_27_CONFIG_SCHEMA_BEGIN */
 #include "mpe_config.h"
+#include "mpe_constants.h"
 #include <stddef.h>
 /* ==================================================================
  * MPE Parameter Registry — Single Source of Truth
@@ -53,6 +54,10 @@ static mpe_param s_registry [] = {
      &g_cfg.timestep.solver_iterations, 64.0, 1.0, 128.0, false},
     {"timestep.max_substeps", "Max Substeps", "Physics substeps per frame cap (spiral-of-death prevention)", p_int,
      cat_timestep, &g_cfg.timestep.max_substeps, 5.0, 1.0, 20.0, true},
+    {"timestep.integration_substeps", "Integration Substeps",
+     "Full physics steps per physics_world_step() (1=off; 2-8 costs N full solves; mitigation, not swept rotational TOI)",
+     p_int, cat_timestep, &g_cfg.timestep.integration_substeps, MPE_INTEGRATION_SUBSTEPS_MIN,
+     MPE_INTEGRATION_SUBSTEPS_MIN, MPE_INTEGRATION_SUBSTEPS_MAX, true},
     {"timestep.max_linear_speed", "Max Linear Speed",
      "Inform-only overspeed guard (m/s): velocities are never scaled back (no guillotine); CCD owns fast bodies and "
         "resolves the impact",
@@ -114,6 +119,12 @@ static mpe_param s_registry [] = {
       "Partially carries cached normal+tangent across ticks; damping absorbs geometric drift. "
       "Cold (0) is the proven-stable default across all regimes; nonzero requires per-regime validation.",
       p_float, cat_solver, &g_cfg.solver.warm_start_damping, 0.0, 0.0, 1.0, true},
+    {"solver.exact_cylinder_sdf", "Exact Cylinder SDF",
+     "Opt-in analytic-support distance gate for finite cylinders (0=shipped capsule proxy; 1=exact flat-cap rejection)",
+     p_int, cat_solver, &g_cfg.solver.exact_cylinder_sdf, 0, 0, 1, true},
+    {"solver.ccd_rotation_guard", "CCD Rotation Guard",
+     "Opt-in conservative rotation-only tunneling guard (0=shipped sphere sweep; 1=angular tip travel expands the sweep)",
+     p_int, cat_solver, &g_cfg.solver.ccd_rotation_guard, 0, 0, 1, true},
     /* ============================================================
      * cat_depenetration
      * ============================================================ */
@@ -169,6 +180,12 @@ static mpe_param s_registry [] = {
      &g_cfg.joints.revolute_max_bias, 5.0, 0.5, 20.0, true},
     {"joints.revolute_motor_gain", "Revolute Motor Gain", "Proportional gain for revolute motor torque", p_float,
      cat_joints, &g_cfg.joints.revolute_motor_gain, 8.0, 0.0, 50.0, true},
+    {"joints.revolute_cfm", "Revolute CFM",
+     "Opt-in K-space compliance on active hinge rows (0=rigid shipped behavior; motor row never softened)", p_float,
+     cat_joints, &g_cfg.joints.revolute_cfm, 0.0, 0.0, 1.0, true},
+    {"joints.revolute_warm_start", "Revolute Warm Start",
+     "Opt-in accumulated-impulse warm start for hinge rows 0-4 (0=cold; motor row never seeded)", p_float,
+     cat_joints, &g_cfg.joints.revolute_warm_start, 0.0, 0.0, 1.0, true},
     /* ============================================================
      * cat_boundary
      * ============================================================ */
@@ -294,8 +311,9 @@ static mpe_param s_registry [] = {
      * cat_composite
      * ============================================================ */
     {"composite.max_parts", "Composite Max Parts",
-     "Per-composite part ceiling (P2 cap 16): an over-cap assembly keeps its first max_parts and counts one clamp",
-     p_int, cat_composite, &g_cfg.composite.max_parts, 16.0, 1.0, 16.0, false},
+     "Per-composite part ceiling (default 16, opt-in up to the hard ceiling 64): an over-cap assembly keeps its first max_parts and counts one clamp",
+     p_int, cat_composite, &g_cfg.composite.max_parts,
+     (double) mpe_composite_default_parts, 1.0, (double) mpe_composite_max_parts, false},
     {"composite.hull", "Composite Hull",
      "Convex hulls behind this flag (WP2.5). Every hull increment ships behind "
      "composite.hull; default 0 = all hull paths OFF, no behavior change unless "

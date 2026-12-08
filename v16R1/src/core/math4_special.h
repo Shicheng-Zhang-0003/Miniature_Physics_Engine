@@ -6,11 +6,11 @@
 #include "math3d.h"
 typedef struct {float matrix [4][4];} math4;
 // Zero Init
-static inline math4 math4_init () {
+static inline math4 math4_init (void) {
     math4 result_matrix = {{{0}}};
     return result_matrix;
 } // Identity Matrices
-static inline math4 math4_identity () {
+static inline math4 math4_identity (void) {
     math4 result_matrix = {{{0}}};
     result_matrix.matrix [0][0] = 1.0f;
     result_matrix.matrix [1][1] = 1.0f;

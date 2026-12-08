@@ -299,6 +299,13 @@ it). Measured: armed rig converges to -0.33% (mean -0.03%), currents stay
 within ±1.5 A, and `odometry_yaw` (red on yaw magnitude) went green on
 the same change with nothing else touched.
 
+**2026-11-29 substep correction:** the filter gain is now
+`alpha = dt/(5/60 + dt)`, with the canonical `dt=1/60` special-cased to
+the exact historical `1/6`. True substeps therefore preserve a 5/60 s
+physical time constant instead of freezing the tick-count gain; the
+`observer_alpha` MFS gate pins both the canonical constant and the scaled
+shorter-tick values.
+
 **Blast radius, adjudicated (not asserted):** `tank` moved (2.37→2.78
 heading, 0.043→0.118 translation) and stays RED — it was red, it is red,
 no baseline touched. `partial_throttle` and `bucket_game` went red
@@ -473,8 +480,8 @@ Live report that surfaced once flips were gone: under both-sticks
 (asymmetric) commands the robot pirouettes/slides instead of tracking
 (single-stick modes track fine). Headless fleet-identical probes
 (temp/tilt_grip.c, temp/tilt_glide.c, temp/tilt_tank.c; temp-only):
-combined (0.5,0.5,0.3) holds all wheels saturated (slip 0.6-1.2 m/s ≫
-VREF 5 mm/s, analytic at full 15.1 N cone) yet the chassis spins in place
+combined (0.5,0.5,0.3) holds all wheels saturated (slip 0.6-1.2 m/s,
+analytic at full 15.1 N Coulomb cone) yet the chassis spins in place
 instead of translating — and the weakest wheel (FR, +0.23 cmd) ends up
 spinning BACKWARD (-11 to -15 mean) with its thrust flipped.
 
@@ -992,7 +999,7 @@ than the commanded torque (accounting for reflected rotor inertia), not this
 gate. That change is not in the tree: it broke the stall endpoint
 (2.21 vs 3.73 N·m) and was reverted. The correct landing order is therefore
 still: (1) make the stall endpoint measurable as a *gated* test, (2) land
-delivered-torque accounting, (3) then retune lateral `VREF`. Step 1 does not
+delivered-torque accounting, (3) then retune lateral traction behavior. Step 1 does not
 exist yet, and without it steps 2 and 3 cannot be verified rather than merely
 believed. That is the actual next piece of work, and it is a test-authoring
 task, not a physics task.
@@ -1195,7 +1202,7 @@ estimator sees:
 incomplete, and a half-landed change here would make the drivetrain *report*
 worse than it *behaves* — the odometry is what a driver trusts. The correct
 landing unit is delivered-torque **plus** a slip term in the odometry model,
-then the lateral `VREF` retune on top. Doing it in the other order is what
+then the lateral traction-behavior retune on top. Doing it in the other order is what
 produced the original revert.
 
 **Open question for whoever picks this up.** `J_rotor = 3.0e-6 kg.m^2` at the
@@ -1766,7 +1773,7 @@ and eliminated, so nobody repeats them:
 
 | hypothesis | result |
 |---|---|
-| `MFS_MECANUM_ANALYTIC_VREF` too small | **flat.** 0.005→5.66, 0.05→5.84, 0.2→5.68 rad/s. Cannot reach it. |
+| `MFS_MECANUM_ANALYTIC_VREF` (retired VREF slider; now one-tick Coulomb closure) too small | **flat.** 0.005→5.66, 0.05→5.84, 0.2→5.68 rad/s. Could not reach it. |
 | the `r × F` reaction torque pumps the wheel | **no.** Removing it entirely made it *worse* (peak wheel 148 vs 61 rad/s). |
 | wheels exceed no-load speed, so [MOTOR-III] drives it | **no.** Hard-clamping every wheel's spin to ±23.35 rad/s after each step still reached −9.3 rad/s. Not downstream of motor overspeed. |
 | bound the reaction torque with the free-speed governor | **no effect at all** (bit-identical to baseline). |
@@ -1993,7 +2000,7 @@ stick after a spin bleeds -4.7 → -0.3 rad/s in 2 s instead of preserving
 the spin, so the driver no longer has to release every stick to recover.
 `yaw_stability` now runs both presets.
 
-**Deliberately NOT touched:** analytic VREF (binary lateral feel;
+**Deliberately NOT touched:** analytic lateral traction closure (binary lateral feel;
 F2 margin thin), cut slam immediacy (debounce to 3 ticks broke
 drive_directions cross-talk + heading hold — reverted with cause),
 mixer rotate authority (structural gates pin it), strafe progression
@@ -2124,12 +2131,16 @@ defects survived, all fixed same-day:
    first time and completely ungated. Fix: new gated `thermal_137`
    (registry 32 → 33). Phase A (motor-level locked-rotor dyno, fixed
    12.8 V): ceiling at tick 803, current derates 9.20 → 6.58 A, torque
-   to 1.312 N·m (71.5% of spec). Phase B (brake dyno: 60 N on the live
+   to 1.312 N·m (71.5% of spec). Phase B (brake dyno: 50 N on the live
    chassis, full command, 600 ticks — a kinematic-chassis freeze was
    TRIED AND REJECTED: it reads as 100% slip to the burnout regulation,
    which cut torque to 1.16 A/wheel and measured the governor instead
-   of the thermal path): 9.46 A total, bus 12.232 V (sag exactly
-   12.8 − 9.46×0.06), fuse untripped, wheels 81.3 °C.
+   of the thermal path): 11.60 A total, bus 12.104 V (sag exactly
+   12.8 − 11.60×0.06), fuse untripped, wheels 67.4 °C. The load was
+   reduced from 60 N when the post-solve depenetration pass stopped
+   applying an infinite floor regardless of `static_plane_enabled`;
+   this fixture has its own finite slab, and 60 N against the slab
+   alone trips the pack fuse.
 7. **[INFORM-30]** driven wheels free-run 45.5 rad/s, above the
    `timestep.max_angular_speed` inform threshold default of 30 — healthy
    wheels flagged overspeed. Inform-only (nothing clamps;

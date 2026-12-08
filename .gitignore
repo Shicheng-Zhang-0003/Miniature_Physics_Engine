@@ -78,6 +78,15 @@ temp/
 # because it compares working trees and both had the file. It is part of the
 # shared set the sync contract governs, so it must be versioned on both sides.
 !v16R1/src/ecosystem/mfs/tests/test_*.c
+# Same principle: these are real versioned sources referenced by the
+# makefile/engine wildcard; broad C artifact patterns must not hide them.
+# (test_* below would otherwise swallow test_* artifacts; sources above must
+# be negated explicitly. build_suite links tests/mpe_suite_audit.c and core
+# wildcard compiles cad/cad_menu_logic.c, so a fresh clone without them
+# fails with "No rule to make target".)
+!v16R1/src/tests/mpe_suite_*.c
+!v16R1/src/cad/cad_*.c
+!v16R1/src/cad/cad_*.h
 __pycache__/
 *.py[cod]
 .pytest_cache/

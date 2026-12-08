@@ -42,8 +42,8 @@
  * data race (UB, lost counts). All mutation goes through __atomic_fetch_add
  * (RELAXED: counts are telemetry, no ordering needed); reads use
  * __atomic_load_n. */
-extern _Atomic unsigned long det_fallback_pow_count;
-extern _Atomic unsigned long det_fallback_trig_count;
+extern MPE_ATOMIC_TYPE(unsigned long) det_fallback_pow_count;
+extern MPE_ATOMIC_TYPE(unsigned long) det_fallback_trig_count;
 void det_fallback_reset (void);
 #ifdef MPE_HAS_GNUC_ATTR
 static inline unsigned long det_fallback_pow_total (void) {return __atomic_load_n (&det_fallback_pow_count, __ATOMIC_RELAXED);}
@@ -157,7 +157,7 @@ static inline double det_sin_small (double x) {
     } double x2 = x * x;
     double term = x;
     double sum = x;
-    /* Terms up to x^17: 18 terms total for 1e-15 accuracy at pi/4 */
+    /* Terms up to x^17: 9 nonzero terms for 1e-15 accuracy at pi/4 */
     term *= -x2 / (2.0 * 3.0);
     sum += term; /* x^3/3! */
     term *= -x2 / (4.0 * 5.0);
@@ -208,13 +208,14 @@ static inline double det_sin_small (double x) {
 } /* Argument reduction for sin/cos: reduce x to [-pi/4, pi/4] using
  * exact rational approximations of pi. Returns reduced x and quadrant. */
 static inline double det_reduce_pi4 (double x, int *quadrant) {
-    /* TRUTH (Cody-Waite two-stage): pi/2 = C1+C2 with C1 low bits removed
-     * so k*C1 is near-exact and the remainder rides in C2. Single-double
-     * r = x-k*(pi/2) rounds k*(pi/2) with error ~k*6e-17 (~4e-13 at 1e4).
-     * Two-stage r = (x-k*C1)-k*C2 keeps |err| < ~1e-15 up to 1e4 and
-     * <5e-13 across the full |x|<1e15 contract. C1+C2 == double(pi/2)
-     * bit-for-bit, so small-arg paths are unchanged.
-     * C1 = 0x3FF921FB54400000 (low ~11 mantissa bits zero), C2 = remainder. */
+    /* TRUTH (Cody-Waite two-stage): pi/2 = C1+C2 with C1 low bits removed so
+     * k*C1 is near-exact while k is within the integer-exact range of double.
+     * Single-double r = x-k*(pi/2) rounds k*(pi/2) with error ~k*6e-17. The
+     * two-stage form keeps error small for moderate |x|, but once |k| exceeds
+     * 2^20 (~1.6e6 rad) k*C1 is no longer exact and reduction error grows
+     * rapidly; measured errors are far above 1e-13 well below 1e15. For that
+     * range we return x unreduced so det_sin/cos take the libm fallback (and
+     * mark it) instead of silently producing wrong results. */
     const double pi_half_hi = 1.57079632673412561417e+00;
     const double pi_half_lo = 6.07710050650619224932e-11;
     const double pi_quarter = 0.78539816339744830961566084581987572104929234984378;
@@ -224,15 +225,13 @@ static inline double det_reduce_pi4 (double x, int *quadrant) {
         return x;
     }
     /* k = round(x * 2/pi). long long: long overflows past ~1e19 (UB) and
-     * k&3 on negative long is implementation-defined pre-C23. Contract:
-     * |x| < 1e15 (integer-exact doubles); beyond that the caller is out of
-     * contract (physics rotors never approach it). */
+     * k&3 on negative long is implementation-defined pre-C23. Beyond the
+     * integer-exact/accurate Cody-Waite range we fall back, not silently. */
     double k_d = x * two_over_pi;
-    if (!(k_d > -1e15) || !(k_d < 1e15)) {
+    if (!(k_d > -1048576.0) || !(k_d < 1048576.0)) {
         *quadrant = 0;
-        /* No mark here: caller det_sin/cos small-path marks once, so the
-         * fallback is counted exactly once per call. */
-        return x; /* out of contract: caller falls back */
+        /* No mark here: caller det_sin/cos small-path marks once. */
+        return x; /* out of accurate range: caller/libm fallback */
     } long long k = (long long) (k_d >= 0.0 ? k_d + 0.5 : k_d - 0.5);
     *quadrant = (int) ((k % 4 + 4) % 4); /* defined for negatives */
     /* Cody-Waite: r = (x - k*C1) - k*C2 in double, in this order. */
@@ -249,7 +248,8 @@ static inline double det_reduce_pi4 (double x, int *quadrant) {
         *quadrant = (*quadrant + 3) & 3;
     } return x_red;
 } /* Full-range sin/cos via argument reduction. Bounds per header contract
- * (|x|<=pi/4 exact; <5e-13 below 1e4; out of contract beyond 1e15).
+ * (|x|<=pi/4 exact; <5e-13 below 1e4; beyond ~1.6e6 rad reduction
+ * accuracy degrades and det_sin/cos fall back to libm with a trig mark).
  * PHYSICS-TRUTH: non-finite input is NaN (libm/IEEE) and marks the trig
  * fallback counter, matching det_sin_small/det_cos_small. */
 static inline double det_sin (double x) {

@@ -1,5 +1,5 @@
 # MPE engine makefile (MPE-only).
-CC = gcc
+CC ?= gcc
 # ---- Windows / MSYS2 / MinGW detection (Linux unchanged when absent) ----
 # Auto-detect: OS=Windows_NT (cmd/mingw32-make), uname MINGW/MSYS/CYGWIN,
 # or CC containing mingw (cross x86_64-w64-mingw32-gcc). Override with
@@ -133,7 +133,8 @@ MSVC_FP_FLAG := $(if $(findstring cl,$(CC)),/fp:strict,)
 #   the same hard-appended traps below, ONLY the -O level differs — so
 #   every test recipe keeps its $(CFLAGS) reference untouched.
 # Command-line CFLAGS/LIBS (e.g. compile_asan) override these defaults.
-CFLAGS ?= $(BASE_CFLAGS) -O0
+MPE_CI_OPT ?= -O0
+CFLAGS ?= $(BASE_CFLAGS) $(MPE_CI_OPT)
 RELEASE_CFLAGS ?= $(BASE_CFLAGS) -O3
 LIBS ?= $(BASE_LIBS)
 # TRUTH: hard-append determinism flags so NEITHER environment NOR
@@ -219,7 +220,8 @@ install: engine mpe-tui ecosystem/capsule/mpe_capsule$(PLUGIN_EXT)
 	install -d $(DESTDIR)$(PREFIX)/lib/mpe/ecosystem
 	for m in mfs mgb capsule; do \
 	  for f in $$(find ecosystem/$$m -name '*$(PLUGIN_EXT)'); do \
-	    install -D -m 0644 $$f $(DESTDIR)$(PREFIX)/lib/mpe/ecosystem/$$f; \
+	    rel=$${f#ecosystem/}; \
+	    install -D -m 0755 $$f $(DESTDIR)$(PREFIX)/lib/mpe/ecosystem/$$rel; \
 	  done; \
 	done; true
 	install -d $(DESTDIR)$(PREFIX)/share/mpe/status
@@ -265,7 +267,7 @@ help:
 	@echo "           --list | --test NAME | --allow-skip (strict SKIP fails without it)"
 	@echo "           MPE_TEST_REGIME=default|light|heavy|brittle|sticky (quick re-runs full suite x5)"
 	@echo "         build_suite | build_suite_scalar | headless | test_suite | test_suite_all"
-	@echo "           (canonical C suite: 69 registered / 67 blocking, MIN_SUITE_ENTRIES=69)"
+	@echo "           (canonical C suite: 120 registered / 118 blocking, MIN_SUITE_ENTRIES=72)"
 	@echo "         mpe-tui (terminal debugger + snapshot suite) | tui-smoke TUI_OUT=<dir> | ecosystem/*/*.so"
 	@echo "         mfs_ecosystem.so (delegates to ecosystem/mfs/Makefile; OUTDIR=<dir> for build_tests.sh)"
 	@echo "         check-deps | check-deps-tui | check-flags | check-new-files (wildcard guard)"
@@ -305,20 +307,19 @@ mfs_ecosystem$(PLUGIN_EXT):
 # Terminal-only executable: live ncurses inspector (overview / object+math /
 # joints / graph / help) plus pipeable --snapshot/--stream dumps that serve
 # as the scriptable debugging output suite. Links the headless-tested core
-# plus springs; never calls GTK/GL at runtime (spring GL render is linked
-# for its physics symbols but never invoked — output is terminal only).
+# plus springs; never calls GTK/GL at runtime. Built MPE_HEADLESS with no
+# epoxy: no graphics output, no GL render path. Terminal CAD is `cad` in shell.
 TUI_SRCS := tui/tui_main.c tui/tui_debugger.c tui/tui_dump.c tui/tui_shell.c
 TUI_CORE = $(MPE_TEST_CORE) $(SPRING_TEST_SRCS)
 TUI_OUT ?= ../../temp/tui_smoke
-# epoxy kept: spring_joint.o render path references GL symbols even though
-# the TUI never calls it at runtime (physics symbols live in the same TU).
+# no epoxy / no GL: MPE_HEADLESS removes spring render references.
 ifeq ($(MPE_WINDOWS),1)
-TUI_LIBS := -lm $(shell pkg-config --libs ncursesw 2>/dev/null || pkg-config --libs ncurses 2>/dev/null || echo -lncurses) $(shell pkg-config --libs epoxy 2>/dev/null || echo "") $(MPE_WIN_LIBS)
+TUI_LIBS := -lm $(shell pkg-config --libs ncursesw 2>/dev/null || pkg-config --libs ncurses 2>/dev/null || echo -lncurses) $(MPE_WIN_LIBS)
 else
-    TUI_LIBS := -lm $(shell pkg-config --libs ncurses) $(shell pkg-config --libs epoxy) -ldl -rdynamic
+    TUI_LIBS := -lm $(shell pkg-config --libs ncurses) -ldl -rdynamic
 endif
 build_tui: $(TUI_SRCS) $(TUI_CORE)
-	$(CC) $(RELEASE_CFLAGS) -Dmpe_tui_main $(TUI_SRCS) $(TUI_CORE) $(TUI_LIBS) -o mpe-tui$(EXE_EXT)
+	$(CC) $(RELEASE_CFLAGS) -DMPE_HEADLESS -Dmpe_tui_main $(TUI_SRCS) $(TUI_CORE) $(TUI_LIBS) -o mpe-tui$(EXE_EXT)
 mpe-tui: build_tui
 tui-smoke: build_tui
 	mkdir -p $(TUI_OUT)
@@ -342,7 +343,7 @@ tui-smoke: build_tui
 # failing test is never misreported as a build failure); test_<name> builds
 # and runs (human use).
 # TRUE god file split: collision_mechanics.c (2305 lines) → 4 focused TUs
-MPE_TEST_CORE := core/physics_world.c core/rigidbody.c core/mpe_registry.c core/mpe_loader.c core/mpe_diag.c core/event_log.c core/det_math.c core/mpe_primary.c core/mig_mass.c core/mig_spec.c core/mig_hull.c core/mig_void.c cad/cad_editor.c cad/cad_view_math.c \
+MPE_TEST_CORE := core/physics_world.c core/rigidbody.c core/mpe_registry.c core/mpe_loader.c core/mpe_diag.c core/event_log.c core/det_math.c core/mpe_primary.c core/mig_mass.c core/mig_spec.c core/mig_hull.c core/mig_void.c cad/cad_editor.c cad/cad_view_math.c cad/cad_menu_logic.c \
 	physics/collision_narrowphase.c physics/collision_cache.c physics/collision_solver.c physics/collision_ccd.c physics/collision_cylinder.c physics/broadphase.c physics/constraint.c physics/revolute_joint.c physics/depenetration.c physics/islands.c \
 	config/mpe_config.c config/mpe_config_schema.c scene/boundary.c ecosystem/mpe_ecosystem.c
 ifeq ($(MPE_WINDOWS),1)
@@ -515,15 +516,18 @@ ecosystem/capsule/mpe_capsule$(PLUGIN_EXT): ecosystem/capsule/mpe_capsule.c core
 # One binary, exact-name dispatch, shared builders (no 30x core recompile).
 # Links core + spring physics + scene I/O (stubs for scene_init/camera live
 # in tests/mpe_suite_main.c). Replaces the 30-binary v1 layout over time.
-MPE_SUITE_SRCS := tests/mpe_suite_main.c tests/mpe_suite_a.c tests/mpe_suite_b.c tests/mpe_suite_c.c tests/mpe_suite_d.c tests/mpe_suite_loader.c tests/mpe_suite_ftc.c tests/mpe_suite_mig.c tests/mpe_suite_cad.c
-MPE_SUITE_DEPS := $(MPE_TEST_CORE) $(SPRING_TEST_SRCS) $(SCENE_TEST_SRCS)
+MPE_SUITE_SRCS := tests/mpe_suite_main.c tests/mpe_suite_a.c tests/mpe_suite_b.c tests/mpe_suite_c.c tests/mpe_suite_d.c tests/mpe_suite_loader.c tests/mpe_suite_ftc.c tests/mpe_suite_mig.c tests/mpe_suite_cad.c tests/mpe_suite_audit.c
+# Header changes used to leave the monolithic suite binary stale — the
+# CAD undo/clipboard fields were compiled with an old cad_editor.h until
+# a forced -B rebuild. Track the public headers as real prerequisites.
+MPE_SUITE_DEPS := $(MPE_TEST_CORE) $(SPRING_TEST_SRCS) $(SCENE_TEST_SRCS) $(wildcard cad/*.h core/*.h)
 # The ftc_ecosystem test needs the bundle fixture: build it first.
 build_suite: $(MPE_SUITE_SRCS) $(MPE_SUITE_DEPS) ecosystem/mfs/mfs_ecosystem$(PLUGIN_EXT) ecosystem/capsule/mpe_capsule$(PLUGIN_EXT)
-	$(CC) $(CFLAGS) $(MPE_RDYNAMIC) $(MPE_SUITE_SRCS) $(MPE_TEST_CORE) $(SPRING_TEST_SRCS) $(SCENE_TEST_SRCS) $(MPE_TEST_LIBS) $(shell pkg-config --libs epoxy) -o test_mpe_suite$(EXE_EXT)
+	$(CC) $(CFLAGS) -DMPE_HEADLESS $(MPE_RDYNAMIC) $(MPE_SUITE_SRCS) $(MPE_TEST_CORE) $(SPRING_TEST_SRCS) $(SCENE_TEST_SRCS) $(MPE_TEST_LIBS) -o test_mpe_suite$(EXE_EXT)
 # DESPOT-2026-10-07 SIMD fallback proof: same suite forced scalar. Green here
 # proves the MPE_SIMD_OFF path (ARM/RISC-V shape) holds every gate.
 build_suite_scalar: $(MPE_SUITE_SRCS) $(MPE_SUITE_DEPS) ecosystem/mfs/mfs_ecosystem$(PLUGIN_EXT) ecosystem/capsule/mpe_capsule$(PLUGIN_EXT)
-	$(CC) $(CFLAGS) -DMPE_SIMD_OFF $(MPE_RDYNAMIC) $(MPE_SUITE_SRCS) $(MPE_TEST_CORE) $(SPRING_TEST_SRCS) $(SCENE_TEST_SRCS) $(MPE_TEST_LIBS) $(shell pkg-config --libs epoxy) -o test_mpe_suite_scalar$(EXE_EXT)
+	$(CC) $(CFLAGS) -DMPE_HEADLESS -DMPE_SIMD_OFF $(MPE_RDYNAMIC) $(MPE_SUITE_SRCS) $(MPE_TEST_CORE) $(SPRING_TEST_SRCS) $(SCENE_TEST_SRCS) $(MPE_TEST_LIBS) -o test_mpe_suite_scalar$(EXE_EXT)
 
 ecosystem/mfs/mfs_ecosystem$(PLUGIN_EXT):
 	$(MAKE) -C ecosystem/mfs mfs_ecosystem$(PLUGIN_EXT)
@@ -536,21 +540,32 @@ test_suite_all: build_suite
 	./test_mpe_suite$(EXE_EXT) --all
 # DESPOT-2026-10-07 P2-1: static analysis + sanitizer gates (CI should run these).
 analyze:
-	$(CC) -fanalyzer $(CFLAGS) -fsyntax-only $(MPE_SUITE_SRCS) $(MPE_TEST_CORE)
+	$(CC) -fanalyzer $(CFLAGS) -DMPE_HEADLESS -fsyntax-only $(MPE_SUITE_SRCS) $(MPE_TEST_CORE)
 asan: build_suite
-	$(CC) $(CFLAGS) -fsanitize=address,undefined -fno-omit-frame-pointer $(MPE_SUITE_SRCS) $(MPE_TEST_CORE) $(SPRING_TEST_SRCS) $(SCENE_TEST_SRCS) $(MPE_TEST_LIBS) $(shell pkg-config --libs epoxy) -o test_mpe_suite_asan$(EXE_EXT)
+	$(CC) $(CFLAGS) -DMPE_HEADLESS $(MPE_RDYNAMIC) -fsanitize=address,undefined -fno-omit-frame-pointer $(MPE_SUITE_SRCS) $(MPE_TEST_CORE) $(SPRING_TEST_SRCS) $(SCENE_TEST_SRCS) $(MPE_TEST_LIBS) -o test_mpe_suite_asan$(EXE_EXT)
 # ThreadSanitizer gate for the process-wide worker pool, concurrent-world
 # dispatch, shared-body narrowphase bookkeeping, registry and live-world locks.
 # Linux TSan needs a non-randomized address layout on hosts whose PIE mappings
 # collide with its shadow range; override TSAN_LAUNCHER to choose another runner.
 TSAN_LAUNCHER ?= $(if $(filter Linux,$(shell uname -s)),setarch $(shell uname -m) -R,)
 tsan: ecosystem/mfs/mfs_ecosystem$(PLUGIN_EXT) ecosystem/capsule/mpe_capsule$(PLUGIN_EXT)
-	$(CC) $(CFLAGS) $(MPE_RDYNAMIC) -fsanitize=thread -fno-omit-frame-pointer $(MPE_SUITE_SRCS) $(MPE_TEST_CORE) $(SPRING_TEST_SRCS) $(SCENE_TEST_SRCS) $(MPE_TEST_LIBS) $(shell pkg-config --libs epoxy) -o test_mpe_suite_tsan$(EXE_EXT)
-	$(CC) $(CFLAGS) -DMPE_HEADLESS -Dmpe_paranoia_determinism -fsanitize=thread -fno-omit-frame-pointer tests/paranoia_determinism.c $(PARANOIA_TEST_CORE) $(MPE_TEST_LIBS) -o test_paranoia_determinism_tsan$(EXE_EXT)
+	mkdir -p ../../temp
+	$(CC) $(CFLAGS) -DMPE_HEADLESS $(MPE_RDYNAMIC) -fsanitize=thread -fno-omit-frame-pointer $(MPE_SUITE_SRCS) $(MPE_TEST_CORE) $(SPRING_TEST_SRCS) $(SCENE_TEST_SRCS) $(MPE_TEST_LIBS) -o test_mpe_suite_tsan$(EXE_EXT)
+	$(CC) $(CFLAGS) -DMPE_HEADLESS -Dmpe_paranoia_determinism -fsanitize=thread -fno-omit-frame-pointer tests/paranoia_determinism.c $(PARANOIA_TEST_CORE) scene/scene_crc.c $(MPE_TEST_LIBS) -o test_paranoia_determinism_tsan$(EXE_EXT)
 	$(TSAN_LAUNCHER) env MPE_THREADS=4 TSAN_OPTIONS=halt_on_error=1 ./test_paranoia_determinism_tsan$(EXE_EXT)
 	$(TSAN_LAUNCHER) env MPE_THREADS=4 TSAN_OPTIONS=halt_on_error=1 ./test_mpe_suite_tsan$(EXE_EXT) --all
 
 plugins: ecosystem/capsule/mpe_capsule$(PLUGIN_EXT)
+
+# Optional GCC hardening + portability proof.  Keeps the canonical
+# deterministic flags intact; adds only checks/hardening, never fast-math.
+# CC need not be literal `gcc` (e.g. x86_64-w64-mingw32-gcc); no x86-only
+# -march/-mfpmath flags are added here. Builds `build_suite`, not GTK.
+strict-gcc:
+	$(MAKE) CC=$(CC) ecosystem/mfs/mfs_ecosystem$(PLUGIN_EXT) ecosystem/capsule/mpe_capsule$(PLUGIN_EXT)
+	$(MAKE) CC=$(CC) CFLAGS="$(CFLAGS) -O2 -std=gnu11 -Wformat=2 -Wstrict-prototypes -Wold-style-definition -Wstrict-aliasing=2 -fPIE -fstack-protector-strong -D_FORTIFY_SOURCE=2 -fno-common -fno-strict-overflow -fstrict-aliasing" build_suite
+
+.PHONY: strict-gcc
 
 .PHONY: clean build_two_world test_two_world build_revolute test_revolute \
 	analyze asan tsan \
@@ -613,7 +628,7 @@ test_paranoia_broadphase: build_paranoia_broadphase
 	./test_paranoia_broadphase$(EXE_EXT)
 
 build_paranoia_energy_momentum: tests/paranoia_energy_momentum.c $(PARANOIA_TEST_CORE)
-	$(CC) $(PARANOIA_CFLAGS) -Dmpe_paranoia_energy_momentum tests/paranoia_energy_momentum.c $(PARANOIA_TEST_CORE) $(SPRING_TEST_SRCS) $(MPE_TEST_LIBS) $(shell pkg-config --libs epoxy) -o test_paranoia_energy_momentum$(EXE_EXT)
+	$(CC) $(PARANOIA_CFLAGS) -Dmpe_paranoia_energy_momentum tests/paranoia_energy_momentum.c $(PARANOIA_TEST_CORE) $(SPRING_TEST_SRCS) $(MPE_TEST_LIBS) -o test_paranoia_energy_momentum$(EXE_EXT)
 test_paranoia_energy_momentum: build_paranoia_energy_momentum
 	./test_paranoia_energy_momentum$(EXE_EXT)
 
@@ -628,12 +643,12 @@ test_paranoia_cylinder_collision: build_paranoia_cylinder_collision
 	./test_paranoia_cylinder_collision$(EXE_EXT)
 
 build_paranoia_determinism: tests/paranoia_determinism.c $(PARANOIA_TEST_CORE)
-	$(CC) $(PARANOIA_CFLAGS) -Dmpe_paranoia_determinism tests/paranoia_determinism.c $(PARANOIA_TEST_CORE) $(MPE_TEST_LIBS) -o test_paranoia_determinism$(EXE_EXT)
+	$(CC) $(PARANOIA_CFLAGS) -Dmpe_paranoia_determinism tests/paranoia_determinism.c $(PARANOIA_TEST_CORE) scene/scene_crc.c $(MPE_TEST_LIBS) -o test_paranoia_determinism$(EXE_EXT)
 test_paranoia_determinism: build_paranoia_determinism
 	./test_paranoia_determinism$(EXE_EXT)
 
 build_paranoia_scene_persistence: tests/paranoia_scene_persistence.c $(PARANOIA_TEST_CORE) physics/spring_joint.c scene/scene_init.c scene/scene_load.c scene/scene_saving.c scene/scene_id_remap.c scene/scene_crc.c
-	$(CC) $(PARANOIA_CFLAGS) -Dmpe_paranoia_scene_persistence tests/paranoia_scene_persistence.c $(PARANOIA_TEST_CORE) physics/spring_joint.c scene/scene_init.c scene/scene_load.c scene/scene_saving.c scene/scene_id_remap.c scene/scene_crc.c $(MPE_TEST_LIBS) $(shell pkg-config --libs epoxy) -o test_paranoia_scene_persistence$(EXE_EXT)
+	$(CC) $(PARANOIA_CFLAGS) -Dmpe_paranoia_scene_persistence tests/paranoia_scene_persistence.c $(PARANOIA_TEST_CORE) physics/spring_joint.c scene/scene_init.c scene/scene_load.c scene/scene_saving.c scene/scene_id_remap.c scene/scene_crc.c $(MPE_TEST_LIBS) -o test_paranoia_scene_persistence$(EXE_EXT)
 test_paranoia_scene_persistence: build_paranoia_scene_persistence
 	mkdir -p ../../temp
 	./test_paranoia_scene_persistence$(EXE_EXT)
@@ -643,12 +658,12 @@ test_paranoia_scene_persistence: build_paranoia_scene_persistence
 # scene_init_default() path plus the FTC robot/drivetrain that `ftc spawn`
 # builds, so it fails on both the scene arrangement and the squeeze itself.
 build_paranoia_default_scene_spawn: tests/paranoia_default_scene_spawn.c $(PARANOIA_TEST_CORE) physics/spring_joint.c scene/scene_init.c ecosystem/mfs/modules/ftc/submodules/robot.c ecosystem/mfs/modules/ftc/submodules/drivetrain.c ecosystem/mfs/modules/ftc/submodules/intake.c ecosystem/mfs/modules/ftc/submodules/motor.c ecosystem/mfs/modules/ftc/submodules/motor_presets.c ecosystem/mfs/modules/ftc/submodules/battery.c
-	$(CC) $(PARANOIA_CFLAGS) -Iecosystem/mfs -Dmpe_paranoia_default_scene_spawn tests/paranoia_default_scene_spawn.c $(PARANOIA_TEST_CORE) physics/spring_joint.c scene/scene_init.c ecosystem/mfs/modules/ftc/submodules/robot.c ecosystem/mfs/modules/ftc/submodules/drivetrain.c ecosystem/mfs/modules/ftc/submodules/intake.c ecosystem/mfs/modules/ftc/submodules/motor.c ecosystem/mfs/modules/ftc/submodules/motor_presets.c ecosystem/mfs/modules/ftc/submodules/battery.c $(MPE_TEST_LIBS) $(shell pkg-config --libs epoxy) -o test_paranoia_default_scene_spawn$(EXE_EXT)
+	$(CC) $(PARANOIA_CFLAGS) -Iecosystem/mfs -Dmpe_paranoia_default_scene_spawn tests/paranoia_default_scene_spawn.c $(PARANOIA_TEST_CORE) physics/spring_joint.c scene/scene_init.c ecosystem/mfs/modules/ftc/submodules/robot.c ecosystem/mfs/modules/ftc/submodules/drivetrain.c ecosystem/mfs/modules/ftc/submodules/intake.c ecosystem/mfs/modules/ftc/submodules/motor.c ecosystem/mfs/modules/ftc/submodules/motor_presets.c ecosystem/mfs/modules/ftc/submodules/battery.c $(MPE_TEST_LIBS) -o test_paranoia_default_scene_spawn$(EXE_EXT)
 test_paranoia_default_scene_spawn: build_paranoia_default_scene_spawn
 	./test_paranoia_default_scene_spawn$(EXE_EXT)
 
 build_paranoia_spring_joints: tests/paranoia_spring_joints.c $(PARANOIA_TEST_CORE) physics/spring_joint.c
-	$(CC) $(PARANOIA_CFLAGS) -Dmpe_paranoia_spring_joints tests/paranoia_spring_joints.c $(PARANOIA_TEST_CORE) physics/spring_joint.c $(MPE_TEST_LIBS) $(shell pkg-config --libs epoxy) -o test_paranoia_spring_joints$(EXE_EXT)
+	$(CC) $(PARANOIA_CFLAGS) -Dmpe_paranoia_spring_joints tests/paranoia_spring_joints.c $(PARANOIA_TEST_CORE) physics/spring_joint.c $(MPE_TEST_LIBS) -o test_paranoia_spring_joints$(EXE_EXT)
 test_paranoia_spring_joints: build_paranoia_spring_joints
 	./test_paranoia_spring_joints$(EXE_EXT)
 

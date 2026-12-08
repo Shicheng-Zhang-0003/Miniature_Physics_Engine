@@ -18,20 +18,6 @@
 #include <math.h>
 #include <stdio.h>
 #include <string.h>
-static const char *dump_type (object_type t) {
-    switch (t) {
-        case object_sphere:
-        return "sphere";
-        case object_cube:
-        return "cube";
-        case object_cylinder:
-        return "cylinder";
-        case object_custom:
-        return "custom";
-        default:
-        return "unknown";
-    }
-}
 static const char *dump_state (const rigidbody *rb) {
     if (!rb) { return "invalid"; }
     if (rb -> static_state) { return "static"; }
@@ -119,8 +105,9 @@ int tui_dump_snapshot (FILE *out, physics_world *world, unsigned long tick, floa
     for (int ci = 0; ci < world -> body_count; ci++) {
         if (world -> bodies [ci].type == object_custom) { ncustom++; }
     }
-    fprintf (out, "[engine] gravity=%+.4f drag=%.5f angScale=%.4f iters=%d substeps=%d\n", C -> world.gravity,
-             C -> world.drag, C -> world.angular_damping_scale, C -> timestep.solver_iterations, C -> timestep.max_substeps);
+    fprintf (out, "[engine] gravity=%+.4f drag=%.5f angScale=%.4f iters=%d frameCap=%d substeps=%d\n",
+             C -> world.gravity, C -> world.drag, C -> world.angular_damping_scale, C -> timestep.solver_iterations,
+             C -> timestep.max_substeps, C -> timestep.integration_substeps);
     fprintf (out, "[engine] slop=%.4f beta=%.3f maxBias=%.2f restThresh=%+.2f warmMatchSq=%.5f\n",
              C -> solver.penetration_slop, C -> solver.bias_factor, C -> solver.max_separation_bias,
              C -> solver.restitution_velocity_thresh, C -> solver.warm_start_match_dist_sq);
@@ -142,7 +129,7 @@ int tui_dump_snapshot (FILE *out, physics_world *world, unsigned long tick, floa
     for (int i = 0; i < world -> body_count; i++) {
         rigidbody *rb = &world -> bodies [i];
         fprintf (out, "[body %d] id=%u gen=%u type=%s state=%s\n", i, rb -> object_id, rb -> object_generation,
-                 dump_type (rb -> type), dump_state (rb));
+                 mpe_object_type_name (rb, 0), dump_state (rb));
         fprintf (out, "  pos=(%+.5f,%+.5f,%+.5f) vel=(%+.5f,%+.5f,%+.5f)|v|=%.5f\n", rb -> position.x, rb -> position.y,
                  rb -> position.z, rb -> velocity.x, rb -> velocity.y, rb -> velocity.z, vector3_length (rb -> velocity));
         fprintf (out, "  acc=(%+.5f,%+.5f,%+.5f)\n", rb -> acceleration.x, rb -> acceleration.y, rb -> acceleration.z);

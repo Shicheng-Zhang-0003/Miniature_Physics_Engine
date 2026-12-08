@@ -45,6 +45,23 @@ int main (void) {
             fail = 1;
         } else { printf ("[PASS] config bounds clamping works\n"); }
     }
+    /* Test 1b: true substeps are default-off and bounded independently of
+     * the GUI frame cap. */
+    {
+        mpe_config_init ();
+        int sub = -1;
+        bool ok = mpe_config_get_int ("timestep.integration_substeps", &sub) && sub == 1;
+        ok = ok && !mpe_config_set_int ("timestep.integration_substeps", 0) && sub == 1;
+        mpe_config_get_int ("timestep.integration_substeps", &sub);
+        ok = ok && !mpe_config_set_int ("timestep.integration_substeps", 9);
+        mpe_config_get_int ("timestep.integration_substeps", &sub);
+        ok = ok && sub == MPE_INTEGRATION_SUBSTEPS_MAX;
+        ok = ok && mpe_config_set_int ("timestep.integration_substeps", 4);
+        mpe_config_get_int ("timestep.integration_substeps", &sub);
+        ok = ok && sub == 4;
+        printf ("%s config integration_substeps default/bounds\n", ok ? "[PASS]" : "[FAIL]");
+        if (!ok) { fail = 1; }
+    }
     /* Test 2: Config persistence - save/load roundtrip */
     {
         mpe_config_init ();

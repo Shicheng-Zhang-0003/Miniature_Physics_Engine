@@ -15,6 +15,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include "mpe_test.h"
 #include "core/mpe_registry.h"
 #include "core/mpe_loader.h"
@@ -538,6 +539,13 @@ int mpe_t_f11_torture (void) {
         /* mpe_param layout: type/key/min/max/storage (see mpe_config.h).
          * param_write_double is TU-static, so write storage directly like
          * the v1 torture test (clamped to [min,max] by construction). */
+        /* New opt-in keys MUST NOT consume an RNG draw: the fixed seed's
+         * per-entry draws are pinned to the pre-feature registry order. */
+        if (strcmp (g_registry [i].key, "timestep.integration_substeps") == 0) { continue; }
+        if (strcmp (g_registry [i].key, "joints.revolute_cfm") == 0) { continue; }
+        if (strcmp (g_registry [i].key, "joints.revolute_warm_start") == 0) { continue; }
+        if (strcmp (g_registry [i].key, "solver.exact_cylinder_sdf") == 0) { continue; }
+        if (strcmp (g_registry [i].key, "solver.ccd_rotation_guard") == 0) { continue; }
         if (g_registry [i].type == p_float) {
             float range = (float) (g_registry [i].max - g_registry [i].min);
             *(float *) g_registry [i].storage =
@@ -550,6 +558,10 @@ int mpe_t_f11_torture (void) {
     }
     if (g_cfg.world.gravity > -1.0f) { g_cfg.world.gravity = -1.0f - ((float) (mpe_next () >> 8) / 16777216.0f) * 16.0f; } else if (g_cfg.world.gravity < -17.0f) { g_cfg.world.gravity = -17.0f; }
     if (g_cfg.timestep.solver_iterations < 96) { g_cfg.timestep.solver_iterations = 96; }
+    /* Integration substeps are an opt-in mitigation, not a torture axis:
+     * multiplying the full solve cost/trajectory partition would invalidate
+     * the fixed-seed 10-stack envelope. Pin to the shipped single step. */
+    g_cfg.timestep.integration_substeps = 1;
     /* DESPOT-2026-10-08: warm-start damping is an experiment knob (default
      * 0=cold proven). Torture randomizes the whole registry including it;
      * pin to 0 here to preserve the proven resolution envelope (like
@@ -718,10 +730,13 @@ int mpe_t_scene_roundtrip (void) {
      * legacy shared path when TMPDIR is unset (direct `make test_suite`). */
     char rt_path [512];
     const char *tmpd = getenv ("TMPDIR");
-    if (tmpd && tmpd [0])
+    if (tmpd && tmpd [0]) {
         snprintf (rt_path, sizeof (rt_path), "%s/mpe_suite_roundtrip.dat", tmpd);
-    else
+    } else {
+        /* ad-hoc runs: ensure fallback dir exists (runner sets TMPDIR). */
+        (void) mkdir ("../../temp", 0777);
         snprintf (rt_path, sizeof (rt_path), "../../temp/mpe_suite_roundtrip.dat");
+    }
     const char *path = rt_path;
     MPE_CHECK (&t, save_scene (path) != 0);
     /* Mutate, then reload and compare. */
@@ -798,10 +813,12 @@ int mpe_t_composite_roundtrip (void) {
     int n_body = w -> body_count;
     char cr_path [512];
     const char *tmpd = getenv ("TMPDIR");
-    if (tmpd && tmpd [0])
+    if (tmpd && tmpd [0]) {
         snprintf (cr_path, sizeof (cr_path), "%s/mpe_suite_composite_roundtrip.dat", tmpd);
-    else
+    } else {
+        (void) mkdir ("../../temp", 0777);
         snprintf (cr_path, sizeof (cr_path), "../../temp/mpe_suite_composite_roundtrip.dat");
+    }
     const char *path = cr_path;
     /* Cycle 1: save, wreck the scene, reload. */
     MPE_CHECK (&t, save_scene (path) != 0);
@@ -810,10 +827,10 @@ int mpe_t_composite_roundtrip (void) {
     MPE_CHECK (&t, w -> body_count == n_body);
     rigidbody *rc = physics_world_body_by_id (w, comp_id);
     MPE_CHECK (&t, rc != NULL && rc -> type == object_composite);
-    MPE_CHECK (&t, rc -> composite_part_count == 2);
-    MPE_CHECK_NEAR (&t, rc -> mass, comp_mass, 1e-4f, "composite-mass");
-    MPE_CHECK_NEAR (&t, comp_mass, 3.0f, 1e-3f, "composite-mass-sum");
+    MPE_CHECK (&t, rc != NULL && rc -> composite_part_count == 2);
     if (rc) {
+        MPE_CHECK_NEAR (&t, rc -> mass, comp_mass, 1e-4f, "composite-mass");
+        MPE_CHECK_NEAR (&t, comp_mass, 3.0f, 1e-3f, "composite-mass-sum");
         MPE_CHECK_NEAR (&t, rc -> position.x, comp_px, 1e-3f, "composite-com-x");
         MPE_CHECK_NEAR (&t, rc -> position.y, comp_py, 1e-3f, "composite-com-y");
         MPE_CHECK_NEAR (&t, rc -> velocity.x, 0.5f, 1e-4f, "composite-v");
@@ -915,6 +932,69 @@ int mpe_t_scene_save_v202_void (void) {
     }
 
     physics_world_cleanup (w);
+    mpe_test_end (&t);
+    return t.failures;
+}
+
+/* MIG cap settlement (2026-12-01): a 17-part composite is legal with the
+ * opt-in 64 cap and must survive scene save/load intact. Loading the same
+ * file into a world configured for the shipped 16-part cap must VETO the
+ * file (leaving the live scene untouched), never truncate it through the
+ * runtime clamp. Before this gate the scene reader rejected every slice
+ * above 16, so the 64-part path was write-only. */
+int mpe_t_scene_composite_cap64 (void) {
+    mpe_test_t t;
+    mpe_test_begin (&t, "scene_composite_cap64");
+    physics_world *w = physics_world_get_primary ();
+    physics_world_init (w);
+    constraint_pool_init (w);
+    const char *tmpd = getenv ("TMPDIR");
+    char path [512];
+    if (tmpd && tmpd [0]) {
+        snprintf (path, sizeof (path), "%s/mpe_suite_scene_cap64.dat", tmpd);
+    } else {
+        snprintf (path, sizeof (path), "../../temp/mpe_suite_scene_cap64.dat");
+    }
+    mpe_config_t cfg = g_cfg;
+    cfg.composite.max_parts = 64;
+    cfg.world.gravity = -9.81f;
+    cfg.world.drag = 0.0f;
+    physics_world_set_config (w, &cfg);
+    mig_part parts [17];
+    memset (parts, 0, sizeof (parts));
+    for (int i = 0; i < 17; i++) {
+        parts [i].type = mig_part_sphere;
+        parts [i].radius = 0.05f;
+        parts [i].position = (vector3) {0.05f * (float) i, 1.0f, 0.0f};
+        parts [i].orientation = (vector4) {1.0f, 0.0f, 0.0f, 0.0f};
+        parts [i].mass_mode = mig_mass_mode_explicit;
+        parts [i].mass = 1.0f;
+    }
+    mpe_clamp_counters_reset ();
+    const int cb = physics_world_add_composite (w, parts, 17);
+    MPE_CHECK (&t, cb == 0 && w -> body_count == 1 && w -> composite_part_count == 17);
+    MPE_CHECK (&t, save_scene (path) != 0);
+    /* A 16-cap world must refuse the file, not load a truncated body. */
+    cfg.composite.max_parts = 16;
+    physics_world_set_config (w, &cfg);
+    MPE_CHECK (&t, scene_loading (path) == 0);
+    MPE_CHECK (&t, w -> body_count == 1 && w -> bodies [0].composite_part_count == 17);
+    /* The same file loads intact under the opt-in cap. */
+    cfg.composite.max_parts = 64;
+    physics_world_set_config (w, &cfg);
+    MPE_CHECK (&t, scene_loading (path) != 0);
+    MPE_CHECK (&t, w -> body_count == 1);
+    if (w -> body_count == 1) {
+        MPE_CHECK (&t, w -> bodies [0].type == object_composite);
+        MPE_CHECK (&t, w -> bodies [0].composite_part_count == 17);
+        MPE_CHECK_NEAR (&t, w -> bodies [0].mass, 17.0f, 1e-5f, "scene 17-part mass");
+    }
+    MPE_CHECK (&t, mpe_clamp_composite_total () == 0ul);
+    remove (path);
+    physics_world_cleanup (w);
+    if (t.failures == 0) {
+        printf ("[PASS] scene cap settlement: 17-part composite round-trips at cap 64, 16-cap load vetoes intact\n");
+    }
     mpe_test_end (&t);
     return t.failures;
 } /* module: per-world cfg, registry dispatch, custom shapes, hooks, id cache,

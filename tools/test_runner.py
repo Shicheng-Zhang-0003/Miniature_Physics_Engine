@@ -3,10 +3,10 @@
 
 Profiles:
   quick    Python runner-contract tests and the canonical C regression suite
-           (72 cases incl. 2 informational diags; full suite re-run under 5
+           (120 cases incl. 2 informational diags; full suite re-run under 5
            regimes default/light/heavy/brittle/sticky via MPE_TEST_REGIME).
   physics  quick + every isolated legacy case (30) and all paranoia cases (15).
-  full     physics + ASan/UBSan suite, MFS robotics (37 gated), TUI snapshots
+  full     physics + ASan/UBSan suite, MFS robotics (38 gated), TUI snapshots
            (9 files), engine build + check-flags.
 
 All run artifacts are written below the project-local temp/qa_runs directory.
@@ -824,6 +824,45 @@ class Runner:
             okay = okay and valid
         return okay
 
+    def tui_shell(self) -> bool:
+        """Scripted headless-shell contract: CLI --dt, hull cp, mfs env."""
+        script = "\n".join([
+            "export composite.hull=1",
+            "touch ell 0 2 0 2 4 5",
+            "cp sel",
+            "stat 0",
+            "stat 1",
+            "env",
+            "status",
+            "exit",
+            "",
+        ])
+        log_path = self.run_dir / "tui-shell-contract.log"
+        command = [str(SRC_DIR / _exe("mpe-tui")), "--shell", "--dt", "0.01"]
+        try:
+            proc = subprocess.run(command, input=script, text=True, capture_output=True,
+                                  cwd=SRC_DIR, env=self.env, timeout=60)
+            output = proc.stdout + proc.stderr
+            rc = proc.returncode
+        except (OSError, subprocess.TimeoutExpired) as error:
+            output, rc = f"shell invocation failed: {error}\n", None
+        log_path.write_text(output, encoding="utf-8")
+        failures: list[str] = []
+        if rc != 0:
+            failures.append(f"exit code {rc}")
+        if "dt=0.01000" not in output:
+            failures.append("--dt did not reach shell status")
+        if not re.search(r"obj 0\s+id=\d+\s+ell\b", output):
+            failures.append("source hull missing from stat 0")
+        if not re.search(r"obj 1\s+id=\d+\s+ell\b", output):
+            failures.append("cp changed hull into another body type")
+        if "[mfs]" not in output or "[unknown]" in output:
+            failures.append("env did not name the mfs registry category")
+        self.add("tui-shell-contract", "tui", "FAIL" if failures else "PASS", kind="test",
+                 return_code=rc, log=str(log_path.relative_to(PROJECT_ROOT)),
+                 detail="; ".join(failures))
+        return not failures
+
     def engine_build(self) -> bool:
         print("\n--- Full GTK engine build and deterministic flags ---")
         build, _ = self.command("engine-clean-rebuild", "engine", [MAKE_CMD, "-B", "engine"], cwd=SRC_DIR,
@@ -831,7 +870,9 @@ class Runner:
         flags, _ = self.command("engine-check-flags", "engine", [MAKE_CMD, "check-flags"], cwd=SRC_DIR,
                                 timeout=60)
         version_ok = False
-        header = SRC_DIR / "mpe_engine.h"
+        # Current checkout is a dirty post-release development head; tagged
+        # v16R1 releases use a3_version_string="v16R1" + a3_release_freeze=1.
+        header = SRC_DIR / "core" / "mpe_version.h"
         if header.is_file():
             version_ok = 'a3_version_string "v16R1-dev"' in header.read_text(encoding="utf-8")
         self.add("engine-version-contract", "engine", "PASS" if version_ok else "FAIL", kind="contract",
@@ -875,6 +916,8 @@ class Runner:
             stage_ok = self.mfs(sanitizer=True)
             okay = stage_ok and okay
             stage_ok = self.tui()
+            okay = stage_ok and okay
+            stage_ok = self.tui_shell()
             okay = stage_ok and okay
             stage_ok = self.tui(sanitizer=True)
             okay = stage_ok and okay

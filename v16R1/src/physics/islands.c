@@ -2,6 +2,7 @@
  * See islands.h for the contract. */
 #include "islands.h"
 #include "constraint.h"
+#include "collision_mechanics.h"
 #include "../core/physics_world.h"
 #include "../config/mpe_constants.h"
 #include <stddef.h>
@@ -36,7 +37,7 @@ static int island_index_of (rigidbody *bodies, rigidbody *body, int body_count) 
     return idx;
 }
 static bool islands_ready (const struct physics_world *world) {return (world) && (world -> bodies) && (world -> island_parent) && (world -> island_label) && (world -> island_awake_flags);}
-void islands_build (struct physics_world *world, broadphase_pair *pairs, int pair_count) {
+void islands_build (struct physics_world *world, const collision_data *manifolds, int manifold_count) {
     if (!islands_ready (world)) { return; }
     rigidbody *bodies = world -> bodies;
     int body_count = world -> body_count;
@@ -50,17 +51,14 @@ void islands_build (struct physics_world *world, broadphase_pair *pairs, int pai
         world -> island_parent [i] = i;
         world -> island_label [i] = -1;
     }
-    if ((pairs) && (pair_count > 0)) {
-        for (int p = 0; p < pair_count; p++) {
-            int a = pairs [p].object_index_a;
-            int b = pairs [p].object_index_b;
-            if ((a < 0) || (a >= body_count) || (b < 0) || (b >= body_count) || (a == b)) { continue; }
-            /* TRUTH: don't merge via both-sleeping pairs (solver skips them).
-             * Old code unioned every broadphase pair incl. bounding-sphere
-             * false positives, keeping giant false islands awake. */
-            bool a_sleep = bodies [a].is_sleeping;
-            bool b_sleep = bodies [b].is_sleeping;
-            if (a_sleep && b_sleep) { continue; }
+    if ((manifolds) && (manifold_count > 0)) {
+        for (int m = 0; m < manifold_count; m++) {
+            if (manifolds [m].contact_count <= 0) { continue; }
+            int a = island_index_of (bodies, manifolds [m].object_a, body_count);
+            int b = island_index_of (bodies, manifolds [m].object_b, body_count);
+            if ((a < 0) || (b < 0) || (a == b)) { continue; }
+            /* Solver skips fully-sleeping edges; don't merge through them. */
+            if (bodies [a].is_sleeping && bodies [b].is_sleeping) { continue; }
             island_union (world, a, b);
         }
     }

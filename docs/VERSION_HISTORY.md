@@ -1,5 +1,12 @@
 # Version History
 
+- **current head — 2026-12-07 (uncommitted post-V1.6-RC1 audit):** 32 `audit_*`
+  regressions plus MIG/CAD/scene/release hardening. Quick profile 134/134
+  checks green, canonical suite 120 total (118 blocking + 2
+  diag-informational), full profile 413 checks / 411 passed / 2 xfailed /
+  30 informational / 0 blocking failures, MGB 44/0. Determinism matrix
+  (`gcc`, `clang`, O0/O3, MPE_THREADS=1/4/8; local extended runs also cover
+  O1/O2/Os + native) with one 12-island hash (`82eb2bde`).
 - **v16R1 — 2026-11-22: external tag V1.6-RC1 pushed (release; internal designation v16R1).** Full v16R1 head:
   MIG composites (WP1–WP2), scene/spec persistence (WP3), CAD editor model
   (WP4/WP8 first slice), CAD editor model menus (7/8/9 pages), voids (WP7

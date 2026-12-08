@@ -72,6 +72,32 @@ class DocsConsistencyTests(unittest.TestCase):
         self.assertIn("- [x] Replace the duplicate GUI and headless physics pipelines", work)
         self.assertNotIn("Unification stays a\n  maintenance item", work)
 
+    def test_canonical_suite_counts_match_registry(self) -> None:
+        registry = read("v16R1/src/tests/mpe_suite_main.c")
+        entries = re.findall(
+            r'^\s*\{"([a-z0-9_]+)",\s*[^,]+,\s*([01])\},\s*$', registry, re.M
+        )
+        total = len(entries)
+        blocking = sum(1 for _, flag in entries if flag == "0")
+        self.assertEqual((total, blocking), (120, 118), "registry changed without doc update")
+        self.assertIn(f"currently {total} entries, {blocking} blocking", read("docs/GLOSSARY.md"))
+        testing = read("v16R1/TESTING.md")
+        self.assertIn(f"canonical C suite ({total} cases)", testing)
+        self.assertIn(f"Canonical C Suite ({total} cases, {blocking} blocking", testing)
+        self.assertIn(
+            f"expects {total}/{blocking} green",
+            read("v16R1/install/linux/linux_install_instructions.md"),
+        )
+        self.assertIn(
+            f"canonical C suite: {total} registered / {blocking} blocking",
+            read("v16R1/src/makefile"),
+        )
+
+    def test_stale_version_and_series_count_comments_are_gone(self) -> None:
+        self.assertNotIn("v15S", read("v16R1/PHYSICS.md"))
+        self.assertNotIn("18 terms total", read("v16R1/src/core/det_math.h"))
+        self.assertIn("9 nonzero terms", read("v16R1/src/core/det_math.h"))
+
 
 if __name__ == "__main__":
     unittest.main()

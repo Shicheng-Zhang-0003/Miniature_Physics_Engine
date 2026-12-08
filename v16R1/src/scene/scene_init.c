@@ -526,6 +526,12 @@ void scene_spawn_config_torture_test (void) {
 #define TORTURE_NEXT() (rng ^= rng << 13, rng ^= rng >> 17, rng ^= rng << 5, rng)
     for (size_t cfg_i = 0; cfg_i < g_registry_count; cfg_i++) {
         const mpe_param *p = &g_registry [cfg_i];
+        /* Opt-in keys MUST NOT consume an RNG draw: pinned F11 sequence. */
+        if (strcmp (p -> key, "timestep.integration_substeps") == 0) { continue; }
+        if (strcmp (p -> key, "joints.revolute_cfm") == 0) { continue; }
+        if (strcmp (p -> key, "joints.revolute_warm_start") == 0) { continue; }
+        if (strcmp (p -> key, "solver.exact_cylinder_sdf") == 0) { continue; }
+        if (strcmp (p -> key, "solver.ccd_rotation_guard") == 0) { continue; }
         if (p -> type == p_float) {
             float range = (float) (p -> max - p -> min);
             float random_value = (float) p -> min + ((float) (TORTURE_NEXT () >> 8) / 16777216.0f) * range;
@@ -571,6 +577,7 @@ void scene_spawn_config_torture_test (void) {
      * joints...) stay fully random. */
     if (g_cfg.world.gravity > -1.0f) { g_cfg.world.gravity = -1.0f - ((float) (TORTURE_NEXT () >> 8) / 16777216.0f) * 16.0f; } else if (g_cfg.world.gravity < -17.0f) { g_cfg.world.gravity = -17.0f; }
     if (g_cfg.timestep.solver_iterations < 96) { g_cfg.timestep.solver_iterations = 96; }
+    g_cfg.timestep.integration_substeps = 1;
     if (g_cfg.solver.penetration_slop > 0.02f) { g_cfg.solver.penetration_slop = 0.010f; }
     if (g_cfg.solver.bias_factor < 0.05f) { g_cfg.solver.bias_factor = 0.10f; }
     if (g_cfg.depenetration.correction_factor < 0.1f) { g_cfg.depenetration.correction_factor = 0.35f; }

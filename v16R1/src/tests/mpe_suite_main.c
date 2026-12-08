@@ -113,6 +113,7 @@ int mpe_t_mig_pendulum_physical (void);
 int mpe_t_mig_composite_stub (void);
 int mpe_t_mig_composite_pool (void);
 int mpe_t_mig_composite_world (void);
+int mpe_t_mig_composite_cap64 (void);
 int mpe_t_mig_composite_broadphase (void);
 int mpe_t_mig_composite_narrowphase (void);
 int mpe_t_mig_floor_ccd_composite (void);
@@ -139,9 +140,48 @@ int mpe_t_mig_void_hook_composite (void); /* MIG WP7 7.0b */
 int mpe_t_cad_editor_model (void);
 int mpe_t_cad_void_model (void); /* MIG WP7 7.0b */
 int mpe_t_scene_save_v202_void (void); /* MIG WP7 7.0d */
+int mpe_t_scene_composite_cap64 (void); /* cap settlement 2026-12-01 */
 int mpe_t_cad_subtract_void (void); /* MIG WP7 7.0c */
+int mpe_t_cad_subtract_pose (void); /* subtract pose/mass 2026-12-01 */
 int mpe_t_cad_view_math (void);
 int mpe_t_cad_wp8_model (void); /* MIG WP8 */
+int mpe_t_cad_hardening (void); /* Phase 0 correctness gates */
+int mpe_t_cad_phase1 (void); /* Phase 1 model/verb gates */
+int mpe_t_cad_phase2 (void); /* Phase 2 UI-backed headless gates */
+int mpe_t_cad_phase3 (void); /* Phase 3 authoring/analysis tool gates */
+/* 2026-11-28 physics-correctness audit regressions (append-only tail). */
+int mpe_t_audit_config_snapshot (void);
+int mpe_t_audit_broadphase_sweep (void);
+int mpe_t_audit_revolute_motor_budget (void);
+int mpe_t_audit_ccd_public_parity (void);
+int mpe_t_audit_depenetration_units (void);
+int mpe_t_audit_floor_gate (void);
+int mpe_t_audit_wall_atomicity (void);
+int mpe_t_audit_cache_telemetry (void);
+int mpe_t_audit_zero_contact_split (void);
+int mpe_t_audit_spring_validation (void);
+int mpe_t_audit_rotor_and_damping (void);
+int mpe_t_audit_manifold_islands (void);
+int mpe_t_audit_ccd_remainder_gravity (void);
+int mpe_t_audit_dt_warning (void);
+int mpe_t_audit_warm_start_compression_policy (void);
+int mpe_t_audit_angular_split_policy (void);
+int mpe_t_audit_true_substepping (void);
+int mpe_t_audit_revolute_cfm_policy (void);
+int mpe_t_audit_revolute_warm_start_policy (void);
+int mpe_t_audit_hull_cylinder_pair (void);
+int mpe_t_audit_ngonal_ring_family (void);
+int mpe_t_audit_terminal_hull_parity (void);
+int mpe_t_audit_exact_cylinder_sdf (void);
+int mpe_t_audit_ccd_rotation_guard (void);
+int mpe_t_audit_hull_scene_persistence (void);
+int mpe_t_audit_rolling_relative_motion (void);
+int mpe_t_audit_hash_state_angular_velocity (void);
+int mpe_t_audit_det_reduce_pi4_fallback (void);
+int mpe_t_audit_anisotropy_cache_stamp (void);
+int mpe_t_audit_anisotropy_cache_fields (void);
+int mpe_t_audit_pool_chunk_plan (void);
+int mpe_t_audit_buckling_guard_retirement (void);
 typedef struct {
     const char *name;
     int (*fn) (void);
@@ -243,14 +283,18 @@ static const mpe_entry_t mpe_registry [] = {
     {"mig_composite_stub", mpe_t_mig_composite_stub, 0},
     /* WP2 2.1 gate (plan §4): composite TYPE + per-world part pool. Type
      * enum append, contiguous slices with per-body indices, inactive slots
-     * never reused, P2 cap 16 counted once (config can only lower), clear
-     * as the sole compaction point, write-on-success bad inputs. */
+     * never reused, shipped cap 16 counted once (config may opt up to the
+     * 64 ceiling), clear as the sole compaction point, write-on-success
+     * bad inputs. */
     {"mig_composite_pool", mpe_t_mig_composite_pool, 0},
     /* WP2 2.2 gate (plan §4): world API completion — whole-assembly
      * validation, stored-slice composition under the P2 cap, COM-framed
      * pool slices, effective per-part kg, and the composed-inertia guard
      * through static/kinematic/sanitize/wake. */
     {"mig_composite_world", mpe_t_mig_composite_world, 0},
+    /* WP7 7.0e cap settlement: default 16, opt-in 64 must store every part
+     * (17 catches the old staged[16] overflow; 64 pins the ceiling). */
+    {"mig_composite_cap64", mpe_t_mig_composite_cap64, 0},
     /* WP2 2.3 gate (plan §4): broadphase part dispatch — the authored
      * covering sphere as the scalar bound, and the per-part COM-symmetric
      * AABB hull through the world pool (body rotation + part-local
@@ -351,11 +395,19 @@ static const mpe_entry_t mpe_registry [] = {
      * (v201 cannot express void records; reload would silently recompose
      * it heavier). Material-only composites still save. */
     {"scene_save_v202_void", mpe_t_scene_save_v202_void, 0},
+    /* Cap settlement: a 17-part composite (legal only under the opt-in 64
+     * cap) round-trips; a 16-cap world vetoes the file instead of silently
+     * truncating persisted geometry. */
+    {"scene_composite_cap64", mpe_t_scene_composite_cap64, 0},
     /* MIG WP7 7.0c: destructive subtract verbs — cad_subtract_box
      * partitions a cube target into up to 6 slabs around a void region,
      * cad_subtract_sphere uses the inscribed cube (disclosed envelope),
      * cad_undo restores the one-level snapshot. */
     {"cad_subtract_void", mpe_t_cad_subtract_void, 0},
+    /* Subtract pose/mass: assembly-frame void centres, moved/rotated
+     * targets cut in their local frame, explicit mass distributed at the
+     * target's effective density (never multiplied by the slab count). */
+    {"cad_subtract_pose", mpe_t_cad_subtract_pose, 0},
     /* MIG WP4 4.6b: the CAD window's VIEW MATH (cad/cad_view_math.c) —
      * orbit-camera basis (orthonormal + eye-on-axis), perspective
      * unprojection (center/edge rays), ray-vs-sphere/box/cylinder
@@ -368,6 +420,43 @@ static const mpe_entry_t mpe_registry [] = {
      * not be. */
     {"cad_view_math", mpe_t_cad_view_math, 0},
     {"cad_wp8_model", mpe_t_cad_wp8_model, 0},
+    {"cad_hardening", mpe_t_cad_hardening, 0},
+    {"cad_phase1", mpe_t_cad_phase1, 0},
+    {"cad_phase2", mpe_t_cad_phase2, 0},
+    {"cad_phase3", mpe_t_cad_phase3, 0},
+    /* 2026-11-28 physics-correctness audit regressions (append-only tail). */
+    {"audit_config_snapshot", mpe_t_audit_config_snapshot, 0},
+    {"audit_broadphase_sweep", mpe_t_audit_broadphase_sweep, 0},
+    {"audit_revolute_motor_budget", mpe_t_audit_revolute_motor_budget, 0},
+    {"audit_ccd_public_parity", mpe_t_audit_ccd_public_parity, 0},
+    {"audit_depenetration_units", mpe_t_audit_depenetration_units, 0},
+    {"audit_floor_gate", mpe_t_audit_floor_gate, 0},
+    {"audit_wall_atomicity", mpe_t_audit_wall_atomicity, 0},
+    {"audit_cache_telemetry", mpe_t_audit_cache_telemetry, 0},
+    {"audit_zero_contact_split", mpe_t_audit_zero_contact_split, 0},
+    {"audit_spring_validation", mpe_t_audit_spring_validation, 0},
+    {"audit_rotor_and_damping", mpe_t_audit_rotor_and_damping, 0},
+    {"audit_manifold_islands", mpe_t_audit_manifold_islands, 0},
+    {"audit_ccd_remainder_gravity", mpe_t_audit_ccd_remainder_gravity, 0},
+    {"audit_dt_warning", mpe_t_audit_dt_warning, 0},
+    {"audit_warm_start_compression_policy", mpe_t_audit_warm_start_compression_policy, 0},
+    {"audit_angular_split_policy", mpe_t_audit_angular_split_policy, 0},
+    {"audit_true_substepping", mpe_t_audit_true_substepping, 0},
+    {"audit_revolute_cfm_policy", mpe_t_audit_revolute_cfm_policy, 0},
+    {"audit_revolute_warm_start_policy", mpe_t_audit_revolute_warm_start_policy, 0},
+    {"audit_hull_cylinder_pair", mpe_t_audit_hull_cylinder_pair, 0},
+    {"audit_ngonal_ring_family", mpe_t_audit_ngonal_ring_family, 0},
+    {"audit_terminal_hull_parity", mpe_t_audit_terminal_hull_parity, 0},
+    {"audit_exact_cylinder_sdf", mpe_t_audit_exact_cylinder_sdf, 0},
+    {"audit_ccd_rotation_guard", mpe_t_audit_ccd_rotation_guard, 0},
+    {"audit_hull_scene_persistence", mpe_t_audit_hull_scene_persistence, 0},
+    {"audit_rolling_relative_motion", mpe_t_audit_rolling_relative_motion, 0},
+    {"audit_hash_state_angular_velocity", mpe_t_audit_hash_state_angular_velocity, 0},
+    {"audit_det_reduce_pi4_fallback", mpe_t_audit_det_reduce_pi4_fallback, 0},
+    {"audit_anisotropy_cache_stamp", mpe_t_audit_anisotropy_cache_stamp, 0},
+    {"audit_anisotropy_cache_fields", mpe_t_audit_anisotropy_cache_fields, 0},
+    {"audit_pool_chunk_plan", mpe_t_audit_pool_chunk_plan, 0},
+    {"audit_buckling_guard_retirement", mpe_t_audit_buckling_guard_retirement, 0},
 };
 #define MPE_NTESTS ((int) (sizeof (mpe_registry) / sizeof (mpe_registry [0])))
 /* Returns 0 pass, 1 fail, 2 skipped.

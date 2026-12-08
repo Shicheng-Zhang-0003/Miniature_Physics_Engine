@@ -66,11 +66,20 @@ static inline vector3 vector3_cross (vector3 vector_a, vector3 vector_b) {
 } static inline vector3 vector3_normalisation (vector3 vector) {
     if (!isfinite (vector.x) || !isfinite (vector.y) || !isfinite (vector.z)) { return vector3_zero (); }
     float length = vector3_length (vector);
-    if ((!isfinite (length)) || (length < math_epsilon)) { return vector3_zero (); }
-    return vector3_scaling (vector, 1.0f / length);
+    if (length < math_epsilon) { return vector3_zero (); }
+    if (isfinite (length)) { return vector3_scaling (vector, 1.0f / length); }
+    /* Finite huge vectors can overflow the float/float squared-length path;
+     * normalize by max-abs scaling instead of falsely rejecting the direction. */
+    double max_abs = fmax (fmax (fabs (vector.x), fabs (vector.y)), fabs (vector.z));
+    if (!(max_abs > 0.0) || !isfinite (max_abs)) { return vector3_zero (); }
+    double sx = (double) vector.x / max_abs, sy = (double) vector.y / max_abs, sz = (double) vector.z / max_abs;
+    double scaled_length = sqrt (sx * sx + sy * sy + sz * sz);
+    if (!(scaled_length > 0.0) || !isfinite (scaled_length)) { return vector3_zero (); }
+    double inv = 1.0 / scaled_length;
+    return (vector3) {(float) (sx * inv), (float) (sy * inv), (float) (sz * inv)};
 } // Quarternion (4D) Functions
 // orientation in rotational w-axis w/o gimbal in any axis
-static inline vector4 vector4_identity () {
+static inline vector4 vector4_identity (void) {
     return (vector4) {1.0f, 0.0f, 0.0f, 0.0f};
 } static inline vector4 vector4_normalisation (vector4 quaternion) {
     if (!isfinite (quaternion.w) || !isfinite (quaternion.x) || !isfinite (quaternion.y) || !isfinite (quaternion.z)) { return vector4_identity (); }
@@ -131,7 +140,7 @@ static inline vector4 vector4_from_axis_with_angle (vector3 rotation_axis, float
     return (vector4) {cosf (half_angle), normalized_axis.x * sine_half_angle, normalized_axis.y * sine_half_angle,
                      normalized_axis.z * sine_half_angle};
 } // 3 ^ 3 matrix Functions
-static inline math3 math3_identity () {
+static inline math3 math3_identity (void) {
     math3 result_matrix = {{{0}}};
     result_matrix.matrix [0][0] = 1.0f;
     result_matrix.matrix [1][1] = 1.0f;

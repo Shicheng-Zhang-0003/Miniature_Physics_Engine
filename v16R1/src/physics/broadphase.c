@@ -269,6 +269,32 @@ static void broadphase_pair_dedupe_begin (broadphase_workspace *ws) {
         } ws -> pair_hash_generation = 1;
     }
 }
+/* ONE swept-expansion invariant shared by hash insertion, swept culling, and
+ * the node-overflow fallback. Divergent clamps used to admit a pair in the
+ * hash walk and then drop it in the cull (or only on overflow ticks): linear
+ * motion is clamped PER AXIS at 10 m, angular tip motion at 2 m and added to
+ * every axis, exactly as insertion has always done. Static/sleeping bodies
+ * do not sweep; corrupt motion contributes zero and the cull's non-finite
+ * position check stays fail-closed. */
+static void broadphase_swept_expansion (rigidbody *rb, float dt, vector3 *out) {
+    if (!out) { return; }
+    out -> x = 0.0f;
+    out -> y = 0.0f;
+    out -> z = 0.0f;
+    if ((!rb) || rb -> static_state || rb -> is_sleeping || (!(dt > 0.0f)) || !isfinite (dt)) { return; }
+    float angular = vector3_length (rb -> angular_velocity) * broadphase_bounding_radius (rb) * dt;
+    if ((!isfinite (angular)) || (angular < 0.0f)) { angular = 0.0f; }
+    if (angular > 2.0f) { angular = 2.0f; }
+    float dx = fabsf (rb -> velocity.x) * dt;
+    float dy = fabsf (rb -> velocity.y) * dt;
+    float dz = fabsf (rb -> velocity.z) * dt;
+    if (!isfinite (dx) || dx < 0.0f) { dx = 0.0f; } else if (dx > 10.0f) { dx = 10.0f; }
+    if (!isfinite (dy) || dy < 0.0f) { dy = 0.0f; } else if (dy > 10.0f) { dy = 10.0f; }
+    if (!isfinite (dz) || dz < 0.0f) { dz = 0.0f; } else if (dz > 10.0f) { dz = 10.0f; }
+    out -> x = dx + angular;
+    out -> y = dy + angular;
+    out -> z = dz + angular;
+}
 static bool pair_already_checked (broadphase_workspace *ws, int min_obj, int max_obj) {
     uint64_t key = a3_broadphase_pair_key (min_obj, max_obj);
     uint32_t index = a3_broadphase_pair_hash (key);
@@ -297,7 +323,7 @@ static void broadphase_update_cell_size (struct physics_world *world, rigidbody 
                                          int body_count) { /* MPE_FTC_059 */
     broadphase_workspace *ws = world ? world -> broadphase : NULL;
     if (!ws) { return; }
-    const mpe_config_t *C = mpe_world_cfg (world);
+    const mpe_config_t *C = mpe_world_step_cfg (world);
     if (body_count <= 0) {
         ws -> current_cell_size = C -> broadphase.cell_size_default;
         ws -> cached_body_count = body_count;
@@ -360,7 +386,7 @@ int broadphase_generate_pairing (struct physics_world *world, broadphase_pair *c
     if (!(dt > 0.0f) || !isfinite (dt)) { dt = 1.0f / 60.0f; }
     /* MPE_TASK_17_CELL_SIZE_CALL_BEGIN */
     if (body_count < 2) {
-        ws -> current_cell_size = mpe_world_cfg (world) -> broadphase.cell_size_default;
+        ws -> current_cell_size = mpe_world_step_cfg (world) -> broadphase.cell_size_default;
         ws -> cached_body_count = body_count;
         ws -> ticks_since_cell_recompute = 0;
         return 0;
@@ -409,58 +435,26 @@ int broadphase_generate_pairing (struct physics_world *world, broadphase_pair *c
         if (!isfinite (extent_x) || extent_x < 0.0f) { extent_x = 1.0f; } else if (extent_x > 500.0f) { extent_x = 500.0f; }
         if (!isfinite (extent_y) || extent_y < 0.0f) { extent_y = 1.0f; } else if (extent_y > 500.0f) { extent_y = 500.0f; }
         if (!isfinite (extent_z) || extent_z < 0.0f) { extent_z = 1.0f; } else if (extent_z > 500.0f) { extent_z = 500.0f; }
-        /* Swept AABB: expand by this tick's linear motion so a fast body
-         * pairs with everything along its path (CCD needs the pair to
-         * exist). Sleeping/static bodies don't move: no expansion.
-         * TRUTH P1-19: add angular sweep |w|*R*dt (tip-speed bound). A fast
-         * spinner sweeps a disc of radius R; linear-only expansion tunnels
-         * rotationally. Conservative: expands all axes uniformly.
-         * TRUTH: corrupt dimensions (NaN radius/extents) degrade to a
-         * conservative span, never NaN arithmetic ((int)NaN is UB, NaN
-         * spans silently drop the body = false negative).
-         * TRUTH: clamp per-tick motion (Box2D maxTranslation 2.0m). Unbounded
-         * |v|*dt (150 m/s, Inf, NaN) explodes cell spans (floorf(Inf) is UB,
-         * millions of inserts exhaust the pool). NaN/negative collapse to 0. */
-        if ((!rb -> static_state) && (!rb -> is_sleeping)) {
-            float ang_sweep = vector3_length (rb -> angular_velocity) * broadphase_bounding_radius (rb) * dt;
-            if ((!isfinite (ang_sweep)) || (ang_sweep < 0.0f)) { ang_sweep = 0.0f; }
-            if (ang_sweep > 2.0f) { ang_sweep = 2.0f; }
-            /* Linear clamp 10m (not 2m): 150m/s*dt=2.5m must still share a
-             * cell; cull sweep (below) uses the same 10m ceiling so an
-             * admission window cannot exceed the cull window. Cost is
-             * bounded by max_cell_span/node cap. Angular stays 2m.
-             * DESPOT-2026-10-20 (truth): the cull sweep clamp used to be
-             * 4m while insertion clamped to 10m per axis — a pair with
-             * vrel*dt in (4m, 10m] was admitted by the hash walk and then
-             * dropped by the cull, and this comment claimed the 4m sweep
-             * "covers only pairs that exist", which was arithmetically
-             * false in exactly the window the 10m clamp was widened for.
-             * Both ceilings are now the same 10m; the divergence window
-             * is gone (CCD continues to pre-clamp genuine fast movers to
-             * touching configuration per tick). */
-            float dx = fabsf (rb -> velocity.x) * dt;
-            float dy = fabsf (rb -> velocity.y) * dt;
-            float dz = fabsf (rb -> velocity.z) * dt;
-            if (!isfinite (dx) || dx < 0.0f)
-                dx = 0.0f;
-            else if (dx > 10.0f)
-                dx = 10.0f;
-            if (!isfinite (dy) || dy < 0.0f)
-                dy = 0.0f;
-            else if (dy > 10.0f)
-                dy = 10.0f;
-            if (!isfinite (dz) || dz < 0.0f)
-                dz = 0.0f;
-            else if (dz > 10.0f)
-                dz = 10.0f;
-            extent_x += dx + ang_sweep;
-            extent_y += dy + ang_sweep;
-            extent_z += dz + ang_sweep;
+        /* Swept AABB: expand by this tick's motion so a fast body pairs with
+         * everything along its path (CCD needs the pair to exist). The SAME
+         * helper drives insertion, culling, and the overflow fallback; a
+         * scalar relative-sweep cap could drop pairs that insertion admitted
+         * (two bodies closing at 10 m/s each have a 20 m combined window).
+         * Corrupt dimensions (NaN radius/extents) degrade to a conservative
+         * span, never NaN arithmetic: (int)NaN is UB and NaN spans silently
+         * drop the body. Motion clamps bound hash cost without changing that
+         * fail-closed stance. */
+        {
+            vector3 swept;
+            broadphase_swept_expansion (rb, dt, &swept);
+            extent_x += swept.x;
+            extent_y += swept.y;
+            extent_z += swept.z;
         }
         /* TRUTH: guard cell_size (bad config 0/NaN -> X/0=Inf, (int)Inf is
          * UB, loop hangs/OOMs). Fall back to default, then 1.0. */
         float cell_size = ws -> current_cell_size;
-        if (!(cell_size > 1e-6f) || !isfinite (cell_size)) { cell_size = mpe_world_cfg (world) -> broadphase.cell_size_default; }
+        if (!(cell_size > 1e-6f) || !isfinite (cell_size)) { cell_size = mpe_world_step_cfg (world) -> broadphase.cell_size_default; }
         if (!(cell_size > 1e-6f) || !isfinite (cell_size)) { cell_size = 1.0f; }
         int min_x = (int) floorf ((rb -> position.x - extent_x) / cell_size);
         int max_x = (int) floorf ((rb -> position.x + extent_x) / cell_size);
@@ -479,7 +473,7 @@ int broadphase_generate_pairing (struct physics_world *world, broadphase_pair *c
          * early telemetry: if it is nonzero, expect pool pressure this tick
          * (see overflow counters) and do not trust timing. */
         bool a3_large_object_clamped = false;
-        const int max_span = mpe_world_cfg (world) -> broadphase.max_cell_span_per_axis;
+        const int max_span = mpe_world_step_cfg (world) -> broadphase.max_cell_span_per_axis;
         if ((max_x - min_x) > max_span) { a3_large_object_clamped = true; }
         if ((max_y - min_y) > max_span) { a3_large_object_clamped = true; }
         if ((max_z - min_z) > max_span) { a3_large_object_clamped = true; }
@@ -507,10 +501,9 @@ int broadphase_generate_pairing (struct physics_world *world, broadphase_pair *c
                         rigidbody *rb_a = &bodies [min_obj];
                         rigidbody *rb_b = &bodies [max_obj];
                         /* TRUTH: swept-insert then unswept cull tunnels fast bodies.
-                         * Cells prove swept-AABB overlap; cull must be swept too.
-                         * Expand by relative displacement over dt (linear + tip),
-                         * clamped like inserts (Box2D-style 2m/4m budgets), PLUS
-                         * the solver slop band: resting pairs at dist =
+                         * Cells prove swept-AABB overlap; cull must use the same
+                         * per-body expansion, not a scalar relative-speed cap.
+                         * Plus the solver slop band: resting pairs at dist =
                          * rad_sum + slop are admitted downstream (pen >= -slop)
                          * and must not be culled here (missed friction).
                          * TRUTH: non-finite inputs emit fail-closed (a corrupt
@@ -520,27 +513,22 @@ int broadphase_generate_pairing (struct physics_world *world, broadphase_pair *c
                          * stress/F8). If it ever fires, the run is degraded:
                          * see overflow counters, do not trust the tick. */
                         vector3 dp = simd_sub (rb_a -> position, rb_b -> position);
-                        float dist_sq = vector3_length_squared (dp);
                         float rad_sum = broadphase_bounding_radius (rb_a) + broadphase_bounding_radius (rb_b);
-                        float sweep = 0.0f;
-                        if ((!rb_a -> static_state && !rb_a -> is_sleeping) ||
-                            (!rb_b -> static_state && !rb_b -> is_sleeping)) {
-                            vector3 dv = simd_sub (rb_a -> velocity, rb_b -> velocity);
-                            float vrel = vector3_length (dv);
-                            float wa = vector3_length (rb_a -> angular_velocity) * broadphase_bounding_radius (rb_a);
-                            float wb = vector3_length (rb_b -> angular_velocity) * broadphase_bounding_radius (rb_b);
-                            if (!isfinite (vrel)) { vrel = 0.0f; }
-                            if (!isfinite (wa)) { wa = 0.0f; }
-                            if (!isfinite (wb)) { wb = 0.0f; }
-                            sweep = (vrel + wa + wb) * dt;
-                            if (!isfinite (sweep) || sweep < 0.0f) { sweep = 0.0f; } else if (sweep > 10.0f) { sweep = 10.0f; }
-                        } float slop_bp = mpe_world_cfg (world) -> solver.penetration_slop;
+                        vector3 sweep_a, sweep_b;
+                        broadphase_swept_expansion (rb_a, dt, &sweep_a);
+                        broadphase_swept_expansion (rb_b, dt, &sweep_b);
+                        float slop_bp = mpe_world_step_cfg (world) -> solver.penetration_slop;
                         if (!isfinite (slop_bp) || slop_bp < 0.0f) { slop_bp = 0.0f; }
-                        float swept_sum = rad_sum + slop_bp + sweep;
+                        float sx = rad_sum + slop_bp + sweep_a.x + sweep_b.x;
+                        float sy = rad_sum + slop_bp + sweep_a.y + sweep_b.y;
+                        float sz = rad_sum + slop_bp + sweep_a.z + sweep_b.z;
                         bool cull_hit = false;
-                        if (!isfinite (dist_sq) || !isfinite (swept_sum)) {
+                        if (!isfinite (dp.x) || !isfinite (dp.y) || !isfinite (dp.z) ||
+                            !isfinite (sx) || !isfinite (sy) || !isfinite (sz)) {
                             cull_hit = true; /* fail-closed on corrupt input */
-                        } else if (dist_sq <= swept_sum * swept_sum) { cull_hit = true; }
+                        } else if ((fabsf (dp.x) <= sx) && (fabsf (dp.y) <= sy) && (fabsf (dp.z) <= sz)) {
+                            cull_hit = true;
+                        }
                         /* Static-static pairs can never produce contact
                          * response (both inverse masses are zero and neither
                          * can wake), yet the BIOBUZZ field's overlapping
@@ -581,34 +569,25 @@ int broadphase_generate_pairing (struct physics_world *world, broadphase_pair *c
                     continue;
                 rigidbody *rb_a = &bodies [ai];
                 rigidbody *rb_b = &bodies [bi];
+                /* Same expansion as hash insertion and swept culling: the
+                 * fallback is a repair for a lost hash insert, not a second
+                 * pairing policy with a narrower budget. */
                 vector3 dp = simd_sub (rb_a -> position, rb_b -> position);
-                float dist_sq = vector3_length_squared (dp);
                 float rad_sum = broadphase_bounding_radius (rb_a) + broadphase_bounding_radius (rb_b);
-                float sweep = 0.0f;
-                if ((!rb_a -> static_state && !rb_a -> is_sleeping) || (!rb_b -> static_state && !rb_b -> is_sleeping)) {
-                    vector3 dv = simd_sub (rb_a -> velocity, rb_b -> velocity);
-                    float vrel = vector3_length (dv);
-                    float wa = vector3_length (rb_a -> angular_velocity) * broadphase_bounding_radius (rb_a);
-                    float wb = vector3_length (rb_b -> angular_velocity) * broadphase_bounding_radius (rb_b);
-                    if (!isfinite (vrel))
-                        vrel = 0.0f;
-                    if (!isfinite (wa))
-                        wa = 0.0f;
-                    if (!isfinite (wb))
-                        wb = 0.0f;
-                    sweep = (vrel + wa + wb) * dt;
-                    if (!isfinite (sweep) || sweep < 0.0f)
-                        sweep = 0.0f;
-                    else if (sweep > 4.0f)
-                        sweep = 4.0f;
-                } float slop_fb = mpe_world_cfg (world) -> solver.penetration_slop;
+                vector3 sweep_a, sweep_b;
+                broadphase_swept_expansion (rb_a, dt, &sweep_a);
+                broadphase_swept_expansion (rb_b, dt, &sweep_b);
+                float slop_fb = mpe_world_step_cfg (world) -> solver.penetration_slop;
                 if (!isfinite (slop_fb) || slop_fb < 0.0f)
                     slop_fb = 0.0f;
-                float swept_sum = rad_sum + slop_fb + sweep;
+                float sx = rad_sum + slop_fb + sweep_a.x + sweep_b.x;
+                float sy = rad_sum + slop_fb + sweep_a.y + sweep_b.y;
+                float sz = rad_sum + slop_fb + sweep_a.z + sweep_b.z;
                 bool fb_hit = false;
-                if (!isfinite (dist_sq) || !isfinite (swept_sum))
+                if (!isfinite (dp.x) || !isfinite (dp.y) || !isfinite (dp.z) ||
+                    !isfinite (sx) || !isfinite (sy) || !isfinite (sz))
                     fb_hit = true;
-                else if (dist_sq <= swept_sum * swept_sum)
+                else if ((fabsf (dp.x) <= sx) && (fabsf (dp.y) <= sy) && (fabsf (dp.z) <= sz))
                     fb_hit = true;
                 if (rb_a -> static_state && rb_b -> static_state) { fb_hit = false; }
                 if (fb_hit) {

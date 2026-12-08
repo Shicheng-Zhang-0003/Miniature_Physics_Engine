@@ -1,6 +1,10 @@
 /* MPE_FTC_070: DC motor electrical model */
 #ifndef motor_h
 #define motor_h
+/* Q-filter gain for the disturbance observer. TAU is five 60 Hz ticks.
+ * The canonical tick returns the historical exact 1/6; shorter true
+ * substeps use tau/(tau+dt) so the physical time constant stays 5/60 s. */
+float motor_observer_alpha (float dt);
 typedef struct {
     /* Electrical (derive from spec sheet: stall_torque, free_speed, stall_current) */
     float resistance; /* ohms */

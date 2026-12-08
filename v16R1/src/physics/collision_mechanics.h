@@ -244,6 +244,13 @@ static inline uint32_t a3_contact_cache_mix_u32 (uint32_t hash_value, uint32_t i
     stamp = a3_contact_cache_mix_u32 (stamp, a3_contact_cache_float_bits (rigid_body -> friction_static));
     stamp = a3_contact_cache_mix_u32 (stamp, a3_contact_cache_float_bits (rigid_body -> friction_kinetic));
     stamp = a3_contact_cache_mix_u32 (stamp, a3_contact_cache_float_bits (rigid_body -> restitution));
+    stamp = a3_contact_cache_mix_u32 (stamp, rigid_body -> friction_anisotropic ? 1u : 0u);
+    stamp = a3_contact_cache_mix_u32 (stamp, a3_contact_cache_float_bits (rigid_body -> friction_along_axis));
+    stamp = a3_contact_cache_mix_u32 (stamp, a3_contact_cache_float_bits (rigid_body -> friction_across_axis));
+    stamp = a3_contact_cache_mix_u32 (stamp, a3_contact_cache_float_bits (rigid_body -> friction_anisotropy_axis.x));
+    stamp = a3_contact_cache_mix_u32 (stamp, a3_contact_cache_float_bits (rigid_body -> friction_anisotropy_axis.y));
+    stamp = a3_contact_cache_mix_u32 (stamp, a3_contact_cache_float_bits (rigid_body -> friction_anisotropy_axis.z));
+    stamp = a3_contact_cache_mix_u32 (stamp, rigid_body -> friction_anisotropy_frame);
     stamp = a3_contact_cache_mix_u32 (stamp, a3_contact_cache_float_bits (rigid_body -> cylinder_half_length));
     stamp = a3_contact_cache_mix_u32 (stamp, (uint32_t) rigid_body -> custom_shape);
     stamp = a3_contact_cache_mix_u32 (stamp, rigid_body -> kinematic ? 2u : 0u);
@@ -266,7 +273,7 @@ static inline uint32_t a3_contact_cache_mix_u32 (uint32_t hash_value, uint32_t i
 /* Capacity of the Sutherland-Hodgman clip polygon buffers. A convex face
  * clipped by 4 half-planes yields at most 8 vertices; 16 is slack. */
 #define MPE_MAX_MANIFOLD_POLY 16
-typedef struct {
+typedef struct collision_data {
     rigidbody *object_a;
     rigidbody *object_b;
     vector3 normal_vector;
@@ -302,9 +309,13 @@ void collision_manifold_solve_order (struct physics_world *world, collision_data
  * the velocity iterations, directly to positions, mass-weighted. Carries
  * no velocity change, so it cannot inflate contact impulses or friction. */
 void collision_apply_split_impulse (collision_data *manifolds, int manifold_count, float dt, const mpe_config_t *cfg);
+/* World-aware variant: honours physics_world's opt-in angular split policy.
+ * NULL world (or policy off) is exactly the legacy whole-body projection. */
+void collision_apply_split_impulse_world (collision_data *manifolds, int manifold_count, float dt,
+                                          const mpe_config_t *cfg, struct physics_world *world);
 /* Rolling + spin resistance, once per tick after the velocity solve. */
 void collision_apply_rolling_resistance (collision_data *manifolds, int manifold_count, float dt,
-                                         const mpe_config_t *cfg);
+                                         const mpe_config_t *cfg, struct physics_world *world);
 /* Poisson restitution: after compression converges, each fresh impact gets
  * e * (this tick's compression impulse) once, then a short relaxation lets
  * friction respond. Correct for multi-contact; Newtonian bias over-pays. */

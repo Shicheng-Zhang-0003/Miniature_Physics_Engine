@@ -94,6 +94,8 @@ static const char *code_name (int code) {
         case mig_spec_missing_mass:   return "mig_spec_missing_mass";
         case mig_spec_bad_mass:       return "mig_spec_bad_mass";
         case mig_spec_bad_colour:     return "mig_spec_bad_colour";
+        case mig_spec_bad_part_name:  return "mig_spec_bad_part_name";
+        case mig_spec_io:             return "mig_spec_io";
         case mig_spec_bad_number:     return "mig_spec_bad_number";
         case mig_spec_trailing:       return "mig_spec_trailing";
         default:                      return "mig_spec_unknown";
@@ -184,7 +186,7 @@ static int parse_dims (mig_spec_toks *t, mig_spec_part *part) {
         part -> radius = v;
         part -> has_dims = 1;
         return mig_spec_ok;
-    } else if (part -> type == 1) { /* cube: dims hx a hy b hz c */
+    } else if (twin == 1) { /* cube and void_cube: dims hx a hy b hz c */
         if (t -> count != 7 || strcmp (t -> toks [1], "hx") != 0 ||
             strcmp (t -> toks [3], "hy") != 0 || strcmp (t -> toks [5], "hz") != 0) {
             return mig_spec_bad_dims;
@@ -304,6 +306,27 @@ static int parse_colour (mig_spec_toks *t, mig_spec_part *part) {
     return mig_spec_ok;
 }
 
+/* v2 amendment 2026-11-28 (WP8): optional per-part `name <token>`.
+ * Same charset/length rule as the object name; a second `name` line in
+ * one part scope is dup_kw, not a silent overwrite. */
+static int parse_part_name (mig_spec_toks *t, mig_spec_part *part) {
+    if (part -> has_name) { return mig_spec_dup_kw; }
+    if (t -> count != 2) { return mig_spec_bad_part_name; }
+    const char *s = t -> toks [1];
+    size_t n = strlen (s);
+    if (n == 0 || n >= MIG_SPEC_NAME_LEN) { return mig_spec_bad_part_name; }
+    for (size_t i = 0; i < n; i++) {
+        char c = s [i];
+        if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+              (c >= '0' && c <= '9') || c == '_' || c == '-')) {
+            return mig_spec_bad_part_name;
+        }
+    }
+    part -> has_name = 1;
+    memcpy (part -> name, s, n + 1);
+    return mig_spec_ok;
+}
+
 /* ---- normalized emit ---------------------------------------------- */
 
 static const char *types [] = {"sphere", "cube", "cylinder",
@@ -337,7 +360,9 @@ static size_t emit_number (double v, char *buf, size_t cap, size_t off) {
     return off;
 }
 
-size_t mig_spec_emit_normalized (const mig_spec *spec, char *buf, size_t cap) {
+/* Internal one-shot emitter. The public wrapper below measures first so a
+ * too-small cap never leaves a truncated file behind. */
+static size_t emit_normalized_into (const mig_spec *spec, char *buf, size_t cap) {
     size_t off = 0;
     /* Line 1: mig <name> */
     off = emit_word ("mig", buf, cap, off);
@@ -443,6 +468,15 @@ size_t mig_spec_emit_normalized (const mig_spec *spec, char *buf, size_t cap) {
         if (off >= cap) { return cap; }
         off = emit_stmt_end (buf, cap, off);
         if (off >= cap) { return cap; }
+        /* v2 part name (only if authored) */
+        if (p -> has_name) {
+            off = emit_word ("name", buf, cap, off);
+            if (off >= cap) { return cap; }
+            off = emit_word (p -> name, buf, cap, off);
+            if (off >= cap) { return cap; }
+            off = emit_stmt_end (buf, cap, off);
+            if (off >= cap) { return cap; }
+        }
         /* colour (only if authored) */
         if (p -> has_colour) {
             off = emit_word ("colour", buf, cap, off);
@@ -459,6 +493,34 @@ size_t mig_spec_emit_normalized (const mig_spec *spec, char *buf, size_t cap) {
         if (off < cap) { buf [off] = '\0'; } else { buf [cap - 1] = '\0'; }
     }
     return off;
+}
+
+size_t mig_spec_emit_normalized (const mig_spec *spec, char *buf, size_t cap) {
+    if (!spec) { return 0; }
+    /* A legal spec is at most 64 parts x a bounded set of grammar lines.
+     * Emit into a private scratch buffer first: the public contract is
+     * "return the required size and write NOTHING when cap is too small",
+     * which a single in-place pass cannot honour. */
+    char scratch [MIG_SPEC_EMIT_CAP];
+    size_t need = emit_normalized_into (spec, scratch, sizeof (scratch));
+    if (need >= sizeof (scratch)) { return need; } /* malformed spec */
+    if (need + 1 > cap) { return need; }
+    memcpy (buf, scratch, need + 1);
+    return need;
+}
+
+char *mig_spec_emit_alloc (const mig_spec *spec, size_t *len_out) {
+    if (!spec) { return NULL; }
+    const size_t need = mig_spec_emit_normalized (spec, NULL, 0);
+    /* A legal spec always emits the header; >= CAP means the private
+     * scratch overflowed (malformed spec), not a size to allocate. */
+    if (need == 0 || need >= MIG_SPEC_EMIT_CAP) { return NULL; }
+    char *buf = (char *) malloc (need + 1);
+    if (!buf) { return NULL; }
+    const size_t wrote = mig_spec_emit_normalized (spec, buf, need + 1);
+    if (wrote != need) { free (buf); return NULL; }
+    if (len_out) { *len_out = need; }
+    return buf;
 }
 
 /* Check that a completed part has all required fields. Returns 0 on
@@ -484,9 +546,9 @@ int mig_spec_parse_file (const char *path, int max_parts, mig_spec *out) {
 
     FILE *f = fopen (path, "r");
     if (!f) {
-        mpe_diag_emit (mpe_diag_error, "mig_spec", code_name (mig_spec_empty_file),
+        mpe_diag_emit (mpe_diag_error, "mig_spec", code_name (mig_spec_io),
                        __FILE__, __LINE__, "cannot open file %s", path);
-        return mig_spec_empty_file;
+        return mig_spec_io;
     }
 
     mig_spec spec;
@@ -603,15 +665,22 @@ int mig_spec_parse_file (const char *path, int max_parts, mig_spec *out) {
         mig_spec_part *p = &spec.parts [current];
         int rc;
         if (strcmp (kw, "dims") == 0) {
-            rc = parse_dims (&t, p);
+            /* The grammar allows each part field at most once: overwriting
+             * a previous dims/pose/material line silently changed the
+             * authored object. Refuse with the named dup_kw error. */
+            rc = p -> has_dims ? mig_spec_dup_kw : parse_dims (&t, p);
         } else if (strcmp (kw, "pose") == 0) {
-            rc = parse_pose (&t, p);
+            rc = p -> has_pose ? mig_spec_dup_kw : parse_pose (&t, p);
         } else if (strcmp (kw, "material") == 0) {
-            rc = parse_material (&t, p);
+            rc = p -> has_material ? mig_spec_dup_kw : parse_material (&t, p);
         } else if (strcmp (kw, "mass") == 0 || strcmp (kw, "density") == 0) {
             rc = parse_mass_or_density (&t, p);
         } else if (strcmp (kw, "colour") == 0) {
-            rc = parse_colour (&t, p);
+            /* v1 doc says at most one per part; the reader must enforce it. */
+            if (p -> has_colour) { rc = mig_spec_dup_kw; }
+            else { rc = parse_colour (&t, p); }
+        } else if (strcmp (kw, "name") == 0) {
+            rc = parse_part_name (&t, p);
         } else {
             diag (&c, mig_spec_unknown_kw, kw, "");
             break;

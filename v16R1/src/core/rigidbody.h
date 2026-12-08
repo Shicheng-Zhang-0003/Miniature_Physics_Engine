@@ -293,14 +293,14 @@ static inline math3 rigidbody_effective_inv_inertia (const rigidbody *rb) {
  * mutation uses __atomic_fetch_add / store (RELAXED, telemetry); read via
  * mpe_clamp_*_total() or __atomic_load_n. Direct reads still compile (legacy
  * tests) but new code must use the accessors. */
-extern _Atomic unsigned long mpe_clamp_mass_events;
-extern _Atomic unsigned long mpe_clamp_radius_events;
-extern _Atomic unsigned long mpe_clamp_half_length_events;
+extern MPE_ATOMIC_TYPE(unsigned long) mpe_clamp_mass_events;
+extern MPE_ATOMIC_TYPE(unsigned long) mpe_clamp_radius_events;
+extern MPE_ATOMIC_TYPE(unsigned long) mpe_clamp_half_length_events;
 /* DESPOT-2026-10-13: runtime solver clamps (split-impulse slop/beta/bias,
  * step dt>0.1) used to rewrite config silently with only a code comment.
  * They now count here too, with the same bounded-stderr discipline, so a
  * fixture can assert zero and an operator can see the substitution. */
-extern _Atomic unsigned long mpe_clamp_solver_events;
+extern MPE_ATOMIC_TYPE(unsigned long) mpe_clamp_solver_events;
 /* DESPOT-2026-10-31 WP1 1.3: composite-policy substitution counter — the
  * shared bus for the P2 part-cap clamp (WP2 keeps the FIRST 16 of an
  * over-cap assembly) and the WP3 load-sum gate. Zero in WP1 BY DESIGN:
@@ -310,7 +310,7 @@ extern _Atomic unsigned long mpe_clamp_solver_events;
  * zero partner counters is the gate's proof the authored-tensor path ran
  * untouched (a clamp would fire needs_inertia_recalc and regenerate the
  * tensor the composition just authored). */
-extern _Atomic unsigned long mpe_clamp_composite_events;
+extern MPE_ATOMIC_TYPE(unsigned long) mpe_clamp_composite_events;
 void mpe_note_solver_clamp (const char *kind, double requested, double stored);
 /* MIG WP2 2.1: counted substitute for the composite part cap (P2): the
  * assembly keeps its first max_parts and this increments the shared

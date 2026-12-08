@@ -13,6 +13,7 @@
 #include <math.h>
 #include <stdint.h>
 #include <stdbool.h>
+#include <string.h>
 #include "core/physics_world.h"
 #include "physics/constraint.h"
 #include "config/mpe_config.h"
@@ -36,6 +37,13 @@ int main (void) {
     /* Deterministic torture over the live registry (fixed seed). */
     for (size_t i = 0; i < g_registry_count; i++) {
         /* mpe_param layout: type/key/min/max/storage (see mpe_config.h). */
+        /* Opt-in keys MUST NOT consume an RNG draw: the fixed seed's draws
+         * are pinned to the pre-feature registry order. */
+        if (strcmp (g_registry [i].key, "timestep.integration_substeps") == 0) { continue; }
+        if (strcmp (g_registry [i].key, "joints.revolute_cfm") == 0) { continue; }
+        if (strcmp (g_registry [i].key, "joints.revolute_warm_start") == 0) { continue; }
+        if (strcmp (g_registry [i].key, "solver.exact_cylinder_sdf") == 0) { continue; }
+        if (strcmp (g_registry [i].key, "solver.ccd_rotation_guard") == 0) { continue; }
         if (g_registry [i].type == p_float) {
             float range = (float) (g_registry [i].max - g_registry [i].min);
             *(float *) g_registry [i].storage =
@@ -51,6 +59,7 @@ int main (void) {
     /* Same guardrails as the engine torture (resolution, not physics). */
     if (g_cfg.world.gravity > -1.0f) { g_cfg.world.gravity = -1.0f - ((float) (t_next () >> 8) / 16777216.0f) * 16.0f; } else if (g_cfg.world.gravity < -17.0f) { g_cfg.world.gravity = -17.0f; }
     if (g_cfg.timestep.solver_iterations < 96) { g_cfg.timestep.solver_iterations = 96; }
+    g_cfg.timestep.integration_substeps = 1;
     if (g_cfg.solver.penetration_slop > 0.02f) { g_cfg.solver.penetration_slop = 0.010f; }
     if (g_cfg.solver.bias_factor < 0.05f) { g_cfg.solver.bias_factor = 0.10f; }
     if (g_cfg.depenetration.correction_factor < 0.1f) { g_cfg.depenetration.correction_factor = 0.35f; }

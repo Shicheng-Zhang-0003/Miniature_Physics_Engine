@@ -1,7 +1,11 @@
 # MFS — overarching module ecosystem ("mfs-simulator")
 
-> **Status 2026-11-09: the suite is 33/33, gated 5/0, 12 ungated info
-> diags.** The full mathematical + programmatic audit prompted by the
+> **Status 2026-11-29: the suite is 38/38, gated 5/0, 12 ungated info
+> diags.** The relative-motion rolling law is opt-in
+> (`world->rolling_relative_policy`, default off), so the historical tank
+> baselines remain intact, and the FTC observer gain scales with true
+> substep `dt` while preserving the 60 Hz trajectory. The full
+> mathematical + programmatic audit prompted by the
 > 26.9:1 → 13.7:1 motor change found seven defects — a stale yaw moment
 > arm delivering 0.833× of the commanded moment, float32 encoder
 > saturation past 2²⁴ counts, battery non-finite guard gaps, a phantom

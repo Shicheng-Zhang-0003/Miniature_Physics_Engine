@@ -10,11 +10,25 @@
 > ⏸ STATUS LINE (keep updated at every step): **WP0 landed and pushed
 > (181c2c0 charter, 0882935 WP0 code, 636b10e playbook — 2026-10-30).
 > 2026-11-22: WP8 CAD editor model menus landed (working tree): page-driven
-> numeric menus on keys 7/8/9 (selection/placement, add/place, group/clipboard).
-> Model-level first; GUI/TUI wiring follows. **v16R1 tagged + released
+> numeric menus on keys 7/8/9 (selection/placement, add/transform,
+> group/clipboard). Current head: headless menu logic wired through the CAD
+> window's own design (no second model); part colour/name persist via v1/v2
+> spec grammar. **v16R1 tagged + released
 > 2026-11-22** (external tag/release `V1.6-RC1`; internal designation `v16R1`;
 > a3_version_string raised v16R1-dev → v16R1; a3_release_freeze=1;
 > GitHub tag pushed).
+> 2026-11-28: CAD editor expansion PHASES 0–2 landed in the working tree.
+> Phase 0 hardened grammar refusal/persistence; Phase 1 added per-design
+> multi-selection, visible/locked/ortho/view editor state, locks and richer
+> transform/analysis verbs; Phase 2 added headless view math/menu actions
+> and wired the GTK feature tree, property inspector, standard views,
+> ortho/perspective, orbit/pan/fit, per-part colour and visibility-aware
+> render/pick. Phase 3 added a headless parameterized subtract-tool/
+> analysis-report brick and wired the GTK tool group + persistent derived
+> readout. `cad_hardening`, `cad_phase1`, `cad_phase2`, `cad_phase3` are
+> green; full suite 118/118 blocking + 2 informational (120 total), quick runner
+> 134/134 checks. The broad CAD-editor pass is complete;
+> deeper parameter dialogs and two-click/section analysis remain deferred.
 > WP1 step 1.1 landed 2026-10-30 (`b0e1cbb`): `mig_pendulum_physical`
 > first-run green on the UNMODIFIED engine — measured period 1.8188 s vs
 > the corrected closed form 1.8184 s, max_drift 0.0003 m, Steiner term
@@ -1324,12 +1338,11 @@ the study's closed-form oracles are the gates' oracles, unchanged.
   `mig_hull_bad_count` (full caller buffer), write-on-success
   preserved. Suite floor 65 → 66; suite 66/66, quick 80/80 at the
   landing.
-- [ ] **2.6.2 n-gonal ring family (frustum/pyramid/bipyramid,
-  `pp_math.md` §5–§6).** Needs the documented trig-exception ruling
-  FIRST: the study's ring builders parametrize with sin/cos, the
-  engine's coordinates are literal-only, so either a ruling admits
-  trig for ring generation with the exact special cases gated
-  separately, or the family ships as an exact-literal subset (n=3,4).
+- [x] **2.6.2 n-gonal ring family (frustum/pyramid/bipyramid,
+  `pp_math.md` §5–§6) — LANDED 2026-11-28 as option (b).** Exact-literal
+  builders for n=3,4 with face-count, mass-property and catalog-parity
+  oracles (`audit_ngonal_ring_family`); larger n still waits for an explicit
+  trig/literal ruling.
 - [x] **2.6.3 Ellipsoid UV builder (LANDED 2026-11-12, gate
   `mig_hull_ellipsoid`, 69th, see the §9 ledger line).** Band-sum mass
   properties gate; affine covariance of the inertia tensor is the
@@ -3059,6 +3072,63 @@ Ledger (new entries get a line, never an edit of a past line):
   `mpe_suite_main.c`. Suite 81/79/0, quick 95/95/0, mgb PASS 44/0, mfs gated 5/0
   info-diags 12, tui-smoke PASS. `make everything` audit not run in this slice.
   `mig_reviews.txt`/`studies/` untracked, never committed.
+
+- 2026-11-28 — CAD editor expansion PHASES 0–2 (working tree): the
+  "more like a CAD editor" pass was landed model-first, then GUI, then
+  docs/gates. Phase 0 fixed spec-emitter cap probing, duplicate-key and
+  file-open refusals, void-cube dims, RGB validation, illegal part names,
+  subtract capacity/containment, and face-based mirror/align/distribute.
+  Phase 1 made undo, clipboard and group ids per-design (no module statics),
+  added the explicit selection mask with filters, per-part visible/locked
+  and view/ortho editor state (never persisted, MIG_SPEC §8), lock refusal
+  on mutating verbs, pivot rotate/scale and bounds/mass/volume/gap verbs.
+  Phase 2 added gated `cad_view_math` (presets, target orbit, NDC pan,
+  AABB fit), the matching menu rows (`7` filters A/V/N/M/O/B, toggles,
+  `8` E/R/T rotate + Y/U scale, `9` A/S/D/F measure + I/J/K/L/O view),
+  and wired them through thin GTK glue: three-pane workspace (feature
+  tree | viewport | property inspector), multi-select clicks, V/L flags,
+  name/colour/position editing, visibility-aware pick/render, standard
+  view/ortho toolbar, Fit button, world axes and Alt+drag / MMB-drag
+  navigation. New gates `cad_hardening`, `cad_phase1`, `cad_phase2` are
+  registered; `make -B build_suite`, `make -j4`, `./test_mpe_suite --all`
+  (84/84 + 2 info), and quick runner (98/98 + 2 info) are green. Phase 3
+  authoring/analysis tooling was closed immediately by the next ledger
+   entry.
+
+- 2026-11-28 — CAD editor expansion PHASE 3 (working tree): the authoring/
+  analysis tooling slice closed the fourth convention area without a new
+  grammar field. `cad/cad_menu_logic.{h,c}` gained parameterized
+  `cad_menu_tool_subtract_box`/`cad_menu_tool_subtract_sphere` helpers (the
+  GUI supplies only numbers; the headless truth keeps verb choice, status
+  and write-on-success refusals) and a deterministic
+  `cad_menu_analysis_report` over the existing bounds/mass/volume/gap/
+  distance verbs. The GTK inspector gained a scrollable tool group (target,
+  local void centre, box half-extents, sphere radius, Subtract buttons) and
+  a persistent derived-analysis label refreshed from `cad_window_design()`;
+  the inspector is scrollable so both groups remain reachable. New gate
+  `cad_phase3` pins exact slab volume, inscribed-sphere envelope, refusal
+  byte-witnesses, undo/redo, save/load through the frozen grammar, and
+  report determinism/no-mutation/closed-form numbers. `make -B build_suite`,
+  `make -j4`, `./test_mpe_suite --all` (112/112 blocking + 2 info, 114 total), and
+  quick runner (124/124 checks + 2 info) are green. Deferred: arbitrary-parameter transform/
+  property dialogs, selection-scoped measures, two-click measure and
+  section views.
+
+- 2026-12-01 — CAP POLICY SETTLED + `staged[16]` P0 FIX (working tree):
+  the shipped default remains `composite.max_parts = 16` (over-cap
+  assemblies keep the first 16 and count one clamp); 64 is the hard
+  structural ceiling, reached only by explicit opt-in. The 2026-11-19
+  WP7 7.0e entry above says "composite.max_parts default" in its 16→64
+  list; read that as the CEILING, not the shipped default. The ceiling
+  now lives once in `config/mpe_constants.h`
+  (`mpe_composite_max_parts`) and drives `MIG_SPEC_MAX_PARTS`,
+  `CAD_MAX_PARTS`, the schema max, `physics_world_composite_cap` and the
+  pool ceiling. Fixed the P0 this exposed: `physics_world_add_composite`
+  staged parts in `composite_part staged[16]` while writing up to the
+  64-part cap, a stack-buffer-overflow reachable from CAD/spawner with
+  `composite.max_parts = 64`. New blocking gate `mig_composite_cap64`
+  covers 17 and 64 parts (pool/body counts, mass, COM framing, zero
+  clamps).
 
 ## §10 Definition of done for v16S (the cut checklist)
 

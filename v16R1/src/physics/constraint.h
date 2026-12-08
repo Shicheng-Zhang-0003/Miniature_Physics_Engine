@@ -23,6 +23,10 @@ typedef struct {
     vector3 axis_b; /* FIX-AUDIT: per-body hinge axis. Zero = fall back to axis_a (legacy callers). */
     float motor_target_speed;
     float motor_max_torque;
+    /* Per-tick torque budget bookkeeping (N*m applied as feedforward, N*m*s
+     * spent by the constraint row). Never persistent drive state. */
+    float motor_torque_banked;
+    float motor_impulse_budget_used;
     float limit_min_rad;
     float limit_max_rad;
     bool motor_enabled;
@@ -32,6 +36,13 @@ typedef struct {
     bool angle_initialized;
     vector3 reference_axis_a;
     vector3 reference_axis_b;
+    /* Opt-in accumulated-impulse warm start (rows 0-4 only; row 5 is the
+     * motor and is deliberately never seeded). pre_step promotes acc->seed
+     * once per tick; every solve call adds its delta to acc. */
+    float warm_acc [5];
+    float warm_seed [5];
+    bool warm_valid;
+    bool warm_pending;
 } revolute_params;
 typedef struct {
     vector3 anchor_a;
@@ -78,7 +89,16 @@ typedef struct {
     } p;
 } constraint;
 struct physics_world;
+/* Single validity/capacity predicates shared by motor feedforward, the
+ * revolute constraint row, sleep gating and diagnostics. `is_active` means
+ * configured with finite values and non-negative torque; `can_drive` adds
+ * strictly positive torque capacity, so a zero-torque motor contributes
+ * exactly zero impulse on every path. */
+bool constraint_revolute_motor_is_active (const revolute_params *p);
+bool constraint_revolute_motor_can_drive (const revolute_params *p);
 void constraint_pool_init (struct physics_world *world);
+/* Invalidate opt-in joint warm-start state (slot reuse / setter / reset). */
+void constraint_revolute_clear_warm (revolute_params *p);
 int constraint_add_revolute (struct physics_world *world, uint32_t id_a, uint32_t id_b, vector3 anchor_a,
                              vector3 anchor_b, vector3 axis_a);
 int constraint_add_fixed (struct physics_world *world, uint32_t id_a, uint32_t id_b, vector3 anchor_a,

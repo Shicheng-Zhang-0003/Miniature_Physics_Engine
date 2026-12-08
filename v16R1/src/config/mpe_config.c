@@ -45,6 +45,8 @@ const char *mpe_config_category_name (param_category cat) {
         return "ui";
         case cat_composite:
         return "composite";
+        case cat_mfs:
+        return "mfs";
         default:
         return "unknown";
     }
@@ -257,15 +259,26 @@ bool mpe_config_save (const char *path) {
         snprintf (stamp, sizeof (stamp), "unknown-time");
     } fprintf (file, "# MPE Engine Configuration\n");
     fprintf (file, "# saved:   %s\n\n", stamp);
-    for (int cat = 0; cat <= cat_composite; cat++) {
+    for (int cat = 0; cat <= cat_mfs; cat++) {
         bool wrote_header = false;
+        const char *section_name = mpe_config_category_name ((param_category) cat);
         for (size_t i = 0; i < g_registry_count; i++) {
             if ((int) g_registry [i].category != cat) { continue; }
             if (!wrote_header) {
-                fprintf (file, "[%s]\n", mpe_config_category_name ((param_category) cat));
+                fprintf (file, "[%s]\n", section_name);
                 wrote_header = true;
-            } const char *dot = strchr (g_registry [i].key, '.');
-            const char *field = dot ? (dot + 1) : g_registry [i].key;
+            } const char *field = g_registry [i].key;
+            size_t sec_len = strlen (section_name);
+            /* Historical mfs key uses a space, not a dot after the category
+             * ("mfs robot.composite"). Strip that prefix first, then apply
+             * the ordinary section.field rule, so the saved pair reloads as
+             * [mfs] robot.composite. */
+            if (strncmp (field, section_name, sec_len) == 0 && field [sec_len] == ' ') {
+                field += sec_len + 1;
+            } else {
+                const char *dot = strchr (field, '.');
+                if (dot) { field = dot + 1; }
+            }
             if (g_registry [i].type == p_float) {
                 /* FIX-AUDIT-DESPOT: %.6f truncated to 6 decimals (gravity
                  * -9.81 survives, but values like 0.0001 print as 0.000100
@@ -413,6 +426,15 @@ bool mpe_config_load (const char *path) {
             fprintf (stderr, "[config] warning: overlong key dropped (section='%s')\n", section);
             continue;
         } const mpe_param *param = mpe_config_find (full_key);
+        /* Reload the one historical key whose registry name uses a space
+         * ("mfs robot.composite"): [mfs] robot.composite becomes the dotted
+         * miss above, then this space-joined form resolves it. Other
+         * sections have dot keys, so the fallback cannot forge a match. */
+        if (!param && section [0] != '\0') {
+            char space_key [128];
+            int space_len = snprintf (space_key, sizeof (space_key), "%s %s", section, key_part);
+            if (space_len >= 0 && (size_t) space_len < sizeof (space_key)) { param = mpe_config_find (space_key); }
+        }
         if (!param) { continue; }
         char *endptr = NULL;
         double parsed = strtod (value_part, &endptr);

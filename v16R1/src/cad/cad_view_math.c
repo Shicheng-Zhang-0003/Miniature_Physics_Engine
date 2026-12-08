@@ -253,3 +253,70 @@ int cad_view_ray_plane (cad_view_ray ray, vector3 point, vector3 normal,
         vector3_scaling (ray.direction, t));
     return 1;
 }
+
+
+/* ---- Phase 2: headless view navigation ------------------------------- */
+
+void cad_view_preset_angles (int preset, float *yaw_deg, float *pitch_deg) {
+    float yaw = 30.0f;
+    float pitch = 25.0f;
+    switch (preset) {
+        case 1: yaw = 0.0f;   pitch = 0.0f;  break; /* front: eye +Z */
+        case 2: yaw = 180.0f; pitch = 0.0f;  break; /* back */
+        case 3: yaw = -90.0f; pitch = 0.0f;  break; /* left: eye -X */
+        case 4: yaw = 90.0f;  pitch = 0.0f;  break; /* right: eye +X */
+        case 5: yaw = 0.0f;   pitch = 85.0f; break; /* top */
+        case 6: yaw = 0.0f;   pitch = -85.0f; break; /* bottom */
+        default: break;
+    }
+    if (yaw_deg) { *yaw_deg = yaw; }
+    if (pitch_deg) { *pitch_deg = pitch; }
+}
+
+cad_view_camera cad_view_with_preset (cad_view_camera camera, int preset) {
+    cad_view_preset_angles (preset, &camera.yaw_deg, &camera.pitch_deg);
+    return camera;
+}
+
+cad_view_camera cad_view_orbit (cad_view_camera camera, float d_yaw_deg,
+                                 float d_pitch_deg) {
+    if (isfinite (d_yaw_deg)) { camera.yaw_deg += d_yaw_deg; }
+    if (isfinite (d_pitch_deg)) { camera.pitch_deg += d_pitch_deg; }
+    if (camera.pitch_deg > 85.0f) { camera.pitch_deg = 85.0f; }
+    if (camera.pitch_deg < -85.0f) { camera.pitch_deg = -85.0f; }
+    return camera;
+}
+
+cad_view_camera cad_view_pan_ndc (cad_view_camera camera, float ndc_dx,
+                                   float ndc_dy) {
+    if (!isfinite (ndc_dx) || !isfinite (ndc_dy)) { return camera; }
+    const float half_h = camera.distance *
+        tanf (cad_view_radians (camera.fov_y_deg) * 0.5f);
+    vector3 shift = vector3_addition (
+        vector3_scaling (cad_view_right (&camera), ndc_dx * half_h * camera.aspect),
+        vector3_scaling (cad_view_up (&camera), ndc_dy * half_h));
+    camera.target = vector3_subtraction (camera.target, shift);
+    return camera;
+}
+
+cad_view_camera cad_view_fit_bounds (cad_view_camera camera, vector3 lo,
+                                      vector3 hi, float margin) {
+    if (!isfinite (margin) || (margin <= 0.0f) ||
+        !isfinite (lo.x) || !isfinite (lo.y) || !isfinite (lo.z) ||
+        !isfinite (hi.x) || !isfinite (hi.y) || !isfinite (hi.z) ||
+        (hi.x < lo.x) || (hi.y < lo.y) || (hi.z < lo.z)) {
+        return camera;
+    }
+    camera.target = vector3_scaling (vector3_addition (lo, hi), 0.5f);
+    const vector3 extent = vector3_subtraction (hi, lo);
+    const float radius = 0.5f * vector3_length (extent);
+    const float tan_v = tanf (cad_view_radians (camera.fov_y_deg) * 0.5f);
+    const float tan_h = tan_v * camera.aspect;
+    float tan_min = tan_v;
+    if ((tan_h > 0.0f) && (tan_h < tan_min)) { tan_min = tan_h; }
+    if (!(tan_min > 0.0f)) { return camera; }
+    float distance = (radius / tan_min) * margin;
+    if (!isfinite (distance) || (distance < 1.5f)) { distance = 1.5f; }
+    camera.distance = distance;
+    return camera;
+}

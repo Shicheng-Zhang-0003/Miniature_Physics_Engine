@@ -1,6 +1,6 @@
 # MPE Configuration System — v16R1
 
-> 86 tunables in 15 categories, live menu (key `6`, two pages, 13 categories
+> 92 tunables in 15 categories, live menu (key `6`, two pages, 13 categories
 > reachable), terminal `env`/`export`, round-trip save/load to
 > `status/engine.cfg`, corrupt-safe load.
 
@@ -19,25 +19,25 @@ Categories:
 | Category | Fields |
 |---|---|
 | `world` | gravity, drag, floor_friction_s/k, rolling_resistance_coeff, angular_damping_scale |
-| `timestep` | solver_iterations, max_substeps, max_linear_speed, max_angular_speed |
+| `timestep` | solver_iterations, max_substeps, integration_substeps (opt-in), max_linear_speed, max_angular_speed |
 | `sleep` | linear_thresh_sq, angular_thresh_sq, timer_duration, wake_linear_thresh_sq, wake_angular_thresh_sq, enable |
-| `solver` | penetration_slop, bias_factor, max_separation_bias, restitution_velocity_thresh, static_friction_thresh, warm_start_match_dist_sq, warm_start_damping |
+| `solver` | penetration_slop, bias_factor, max_separation_bias, restitution_velocity_thresh, static_friction_thresh, warm_start_match_dist_sq, warm_start_damping (opt-in), exact_cylinder_sdf (opt-in), ccd_rotation_guard (opt-in) |
 | `depenetration` | correction_factor, max_correction, wake_depth_thresh, rebuild_iterations |
 | `broadphase` | cell_size_default/min/max/multiplier, max_cell_span_per_axis |
-| `joints` | max_acceleration, default_spring_k/damping, soft_spring_k/damping, revolute_beta/max_bias/motor_gain |
+| `joints` | max_acceleration, default_spring_k/damping, soft_spring_k/damping, revolute_beta/max_bias/motor_gain, revolute_cfm/revolute_warm_start (opt-in) |
 | `boundary` | floor_emergency_slop, safety_net_enabled |
-| `spawner` | mass, radius, cube_mass/extent, cyl_mass/radius/half_length, hull_mass/size/height (WP2.6: the three shared hull dials, all five catalog kinds), speed, friction_s/k, overlap_max_attempts/thresh |
+| `spawner` | mass, radius, cube_mass/extent, cyl_mass/radius/half_length, hull_mass/size/height, ell_height (WP2.6: the shared hull dials, all five catalog kinds), speed, friction_s/k, overlap_max_attempts/thresh |
 | `body_defaults` | sphere/cube/cylinder restitution, friction_s/k |
 | `camera` | move_speed, mouse/steer_sensitivity, horizontal_friction, jump_height, ijkl_speed |
 | `render` | light_x/y/z, ambient_strength, specular_coeff/exponent |
 | `ui` | change_rate_game/debug, long_run_ticks, enter_spawn_delay/interval |
-| `composite` | max_parts (per-composite part ceiling; config schema currently 1..16, default 16; MIG_SPEC/CAD cap 64 — see REMAINING_WORK/config consistency), hull (WP2.6 hull-consumption master flag, 0/1) |
+| `composite` | max_parts (per-composite part ceiling; schema 1..64 with default 16 preserving the shipped P2 cap, opt-in raises up to the MIG_SPEC/CAD ceiling of 64), hull (WP2.6 hull-consumption master flag, 0/1) |
 | `mfs` | robot.composite (WP5: build the FTC robot as one composite body, 0/1) |
 
 Counts per category (registry truth, `grep -o cat_ config/mpe_config_schema.c`):
-world 6, timestep 4, sleep 6, solver 7, depenetration 4, broadphase 5,
-joints 8, boundary 2, spawner 15, body_defaults 9, camera 6, render 6,
-ui 5, composite 2, mfs 1 = **86**.
+world 6, timestep 5, sleep 6, solver 9, depenetration 4, broadphase 5,
+joints 10, boundary 2, spawner 16, body_defaults 9, camera 6, render 6,
+ui 5, composite 2, mfs 1 = **92**.
 
 ### GUI menu reachability (honest note)
 
@@ -50,9 +50,10 @@ pages' digit keys are routed; `6` is the close toggle):
   `7` Save, `8` Reset Defaults, `9`/`0` Back.
 
 `composite` and `mfs` have no menu page. Set them from the TUI shell
-(`export composite.hull=1`, `export composite.max_parts=16` (or configured max) — the
-snapshot/stream shells keep per-run config copies, but `--shell` binds the
-global registry so `export` reaches the live world) or via
+(`export composite.hull=1`, `export composite.max_parts=64` to opt into the
+frozen MIG/CAD ceiling; default 16 — the snapshot/stream shells keep per-run
+config copies, but `--shell` binds the global registry so `export` reaches the
+live world) or via
 `status/engine.cfg` + `config load`. The one exception shape:
 `mfs robot.composite`'s key contains a space, so neither terminal's
 `export KEY=value` can address it (both tokenize on whitespace) — set it in
@@ -114,8 +115,12 @@ bounds.
 - Text INI format, grouped by category.
 - F11 torture guardrails: gravity −17…−1, solver_iterations ≥ 96 (proven
   envelope for the 10:1 validation column); material/world extremes stay
-  fully random. `mpe_config_save_guarded()` refuses to publish torture
-  values as the next boot's defaults.
+  fully random. The five opt-in keys (`timestep.integration_substeps`,
+  `joints.revolute_cfm`, `joints.revolute_warm_start`,
+  `solver.exact_cylinder_sdf`, `solver.ccd_rotation_guard`) are skipped
+  **without consuming an RNG draw**, so the fixed-seed sequence stays pinned
+  to the pre-feature registry. `mpe_config_save_guarded()` refuses to publish
+  torture values as the next boot's defaults.
 
 ---
 

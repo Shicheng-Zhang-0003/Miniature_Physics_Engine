@@ -703,7 +703,7 @@ static int mfs_reg_detach (physics_world *w, void *state) {
     free (state);
     return 0;
 }
-static int mfs_reg_pre (physics_world *w, float dt, void *state) {
+static void mfs_reg_pre (physics_world *w, float dt, void *state) {
     s_reg_pre_calls++;
     if (state) *(int *) state += 1;
     if (!s_reg_hooked) {
@@ -711,7 +711,7 @@ static int mfs_reg_pre (physics_world *w, float dt, void *state) {
         /* The regression itself: detach this module from inside its own tick. */
         int rc = mfs_internal_module_detach ("mfs-registry-probe", w);
         MFS_INFO ("self-detach from own pre_step returned %d (0 = deferred)", rc);
-    } return 0;
+    }
 }
 static const mpe_module_desc_t mfs_reg_desc = {
     .abi = MPE_MODULE_ABI,
@@ -2133,18 +2133,23 @@ int mfs_t_hive_shot (void) {
  *   1.8338 N.m output spec. A model that pins 150 C while still
  *   delivering stall current is not derating, it is lying.
  *
- *   Phase B (robot level): brake dyno — a constant 60 N opposing force on
+ *   Phase B (robot level): brake dyno — a constant 50 N opposing force on
  *   the LIVE chassis (rb_apply_forces_perfect, the same external-force
  *   choke point every in-tree force source uses), all four wheels
- *   commanded full against it. A kinematic-chassis freeze was TRIED AND
- *   REJECTED: a frozen chassis reads as 100% slip to the burnout
- *   regulation, which cuts drive torque — the motors ran nearly unloaded
- *   (measured 1.16 A/wheel, +1.75 K in 10 s), measuring the governor
- *   instead of the thermal path. 10 s of hauled driving must stay
- *   finite, must NOT trip the 20 A pack fuse (sustained draw ~15 A;
- *   breakaway transients ride through by design), must show bus sag
- *   (V = OCV - I*R_int through the 0.06 ohm pack), and must heat every
- *   wheel measurably above ambient WITHOUT pinning the ceiling. */
+ *   commanded full against it. The load was 60 N while the post-solve
+ *   depenetration pass applied an implicit infinite floor on top of this
+ *   fixture's finite slab; removing that phantom support makes 60 N pin
+ *   the wheels against the slab hard enough to trip the pack fuse, so the
+ *   dyno is calibrated to the real two-surface contact at 50 N. A
+ *   kinematic-chassis freeze was TRIED AND REJECTED: a frozen chassis
+ *   reads as 100% slip to the burnout regulation, which cuts drive torque
+ *   — the motors ran nearly unloaded (measured 1.16 A/wheel, +1.75 K in
+ *   10 s), measuring the governor instead of the thermal path. 10 s of
+ *   hauled driving must stay finite, must NOT trip the 20 A pack fuse
+ *   (sustained draw ~15 A; breakaway transients ride through by design),
+ *   must show bus sag (V = OCV - I*R_int through the 0.06 ohm pack), and
+ *   must heat every wheel measurably above ambient WITHOUT pinning the
+ *   ceiling. */
 int mfs_t_thermal_137 (void) {
     mfs_test_t t;
     mfs_test_begin (&t, "thermal_137");
@@ -2195,15 +2200,15 @@ int mfs_t_thermal_137 (void) {
         mfs_test_world (&w);
         extern const mpe_module_desc_t mpe_module_desc;
         MFS_CHECK (t_ptr, physics_world_attach_module (&w, &mpe_module_desc) >= 0);
-        /* Spawn at x=-8: a 13.7:1 robot hauling 60 N covers ~13 m in 10 s
-         * and must still be on the 20 m test slab (x in [-10, 10]). */
+        /* Spawn at x=-8: a 13.7:1 robot hauling 50 N stays on the 20 m
+         * test slab (x in [-10, 10]) for the full 10 s dyno run. */
         int si = ftc_fleet_spawn (&w, -8.0f, ftc_robot_rest_height (), 0.0f, MOTOR_GB_5203_13_7, FTC_DRIVETRAIN_MECANUM);
         MFS_CHECK (t_ptr, si >= 0);
         ftc_robot *robot = ftc_fleet_get (&w, si);
         MFS_CHECK (t_ptr, robot != NULL);
         rigidbody *ch = mfs_chassis_or_null (&w, robot);
         MFS_CHECK (t_ptr, ch != NULL);
-        const vector3 brake = {-60.0f, 0.0f, 0.0f}; /* dyno brake, opposes +x haul */
+        const vector3 brake = {-50.0f, 0.0f, 0.0f}; /* dyno brake, opposes +x haul */
         float t_max = 0.0f;
         int fail = 0;
         for (int k = 0; k < 600 && !fail; k++) {
@@ -2219,7 +2224,9 @@ int mfs_t_thermal_137 (void) {
         MFS_CHECK (t_ptr, fail == 0);
         /* Bus sag read through the pack model from the measured wheel
          * currents (4 x ~3.8 A through 0.06 ohm ~ 0.9 V of sag — the
-         * brownout this battery model exists to expose). */
+         * brownout this battery model exists to expose). The relative
+         * rolling law is opt-in only; default baselines stay on the shipped
+         * absolute-spin law. */
         float total_I = 0.0f;
         for (int i = 0; i < robot -> wheel_count; i++) { total_I += robot -> wheel_motors [i].current; }
         float v_bus = battery_get_voltage (&robot -> battery, total_I);
@@ -2232,6 +2239,24 @@ int mfs_t_thermal_137 (void) {
         physics_world_cleanup (&w);
     }
     if (t_ptr -> failures == 0) { printf ("[PASS] thermal_137: 150 C ceiling reachable and derating at 13.7:1; part throttle heats without tripping the fuse\n"); }
+    mfs_test_end (t_ptr);
+    return t_ptr -> failures;
+}
+
+int mfs_t_observer_alpha (void) {
+    mfs_test_t t_holder;
+    mfs_test_t *t_ptr = &t_holder;
+    mfs_test_begin (t_ptr, "observer_alpha");
+    /* Shipped 60 Hz path must remain exactly 1/6; true substeps keep the
+     * same 5/60 s physical tau instead of freezing the tick-count gain. */
+    MFS_CHECK_NEAR (t_ptr, motor_observer_alpha (1.0f / 60.0f), 1.0f / 6.0f, 0.0f, "canonical alpha");
+    MFS_CHECK_NEAR (t_ptr, motor_observer_alpha (1.0f / 120.0f), 1.0f / 11.0f, 1.0e-6, "half-tick alpha");
+    MFS_CHECK_NEAR (t_ptr, motor_observer_alpha (1.0f / 30.0f), 2.0f / 7.0f, 1.0e-6, "30 Hz alpha");
+    MFS_CHECK_NEAR (t_ptr, motor_observer_alpha (0.0f), 0.0f, 0.0f, "zero dt");
+    MFS_CHECK_NEAR (t_ptr, motor_observer_alpha (NAN), 0.0f, 0.0f, "invalid dt is inert");
+    if (t_ptr -> failures == 0) {
+        printf ("[PASS] observer_alpha: canonical gain preserved, substep gain scales with dt\n");
+    }
     mfs_test_end (t_ptr);
     return t_ptr -> failures;
 }

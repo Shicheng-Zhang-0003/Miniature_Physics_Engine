@@ -163,14 +163,27 @@ void spawner_launch_spec (int store_index) {
         main_camera_fov.position,
         vector3_scaling (main_camera_fov.forward_vector, 3.0f));
     const vector3 delta = vector3_subtraction (target, bridge.totals.com);
+    /* Authored surface (material + per-part colour) travels alongside
+     * the RAW assembly-frame parts. cad_build's out_parts are already
+     * COM-rebased, so copy the authored parts instead and translate
+     * them so the assembly's COM lands at the spawn point. */
+    mig_part_surface surfaces [CAD_MAX_PARTS];
+    if (cad_export_surfaces (&loaded, surfaces) != cad_ok) {
+        spawner_spec_refusal_count++;
+        event_log_push (2, "spec spawn failed: %s (surface export)", src -> name);
+        return;
+    }
+    mig_part world_parts [CAD_MAX_PARTS];
     for (int i = 0; i < loaded.count; i++) {
-        loaded.parts [i].position =
-            vector3_addition (loaded.parts [i].position, delta);
+        world_parts [i] = loaded.parts [i];
+        world_parts [i].position =
+            vector3_addition (world_parts [i].position, delta);
     }
     physics_world *world = physics_world_get_primary ();
-    const int body_index = physics_world_add_composite (world,
-                                                        loaded.parts,
-                                                        loaded.count);
+    const int body_index = physics_world_add_composite_surfaced (world,
+                                                                 world_parts,
+                                                                 surfaces,
+                                                                 loaded.count);
     if (body_index < 0) {
         spawner_spec_refusal_count++;
         event_log_push (2, "spec spawn failed: %s (mass/bound window or part cap)",

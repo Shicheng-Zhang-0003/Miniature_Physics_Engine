@@ -47,7 +47,6 @@
 #include <stdbool.h>
 #include <stdio.h>
 
-#define WELD_PART_CAP 16        /* the engine's composite part cap */
 #define WELD_OVERLAP_EPS 0.02f  /* covering spheres must overlap by this */
 
 static bool drag_active = false;
@@ -84,7 +83,7 @@ static int weld_count_parts (physics_world *w, rigidbody *src, bool *unsupported
 static void weld_collect_parts (physics_world *w, rigidbody *src, mig_part parts [], int *count,
                                 float fr_s [], float fr_k [], float rest []) {
     if (src -> type != object_composite) {
-        if (*count >= WELD_PART_CAP) { return; }
+        if (*count >= mpe_composite_max_parts) { return; }
         mig_part *p = &parts [*count];
         p -> type = (mig_part_type) weld_type_to_mig (src -> type);
         p -> radius = (src -> type == object_cube) ? 0.0f : src -> radius;
@@ -103,8 +102,9 @@ static void weld_collect_parts (physics_world *w, rigidbody *src, mig_part parts
     /* Composite source: expand its pool slice out to world frame, the
      * exact pose math the renderer draws with (new_render.c:383). */
     for (int pi = 0; pi < src -> composite_part_count; pi++) {
-        if (*count >= WELD_PART_CAP) {
-            printf ("[weld] part cap %d reached: tail parts dropped\n", WELD_PART_CAP);
+        if (*count >= mpe_composite_max_parts) {
+            printf ("[weld] structural part ceiling %d reached: tail parts dropped\n",
+                    mpe_composite_max_parts);
             return;
         }
         long slot = (long) src -> part_base + (long) pi;
@@ -195,13 +195,15 @@ static void weld_collect_parts (physics_world *w, rigidbody *src, mig_part parts
         printf ("[weld] refused: source body holds void parts — weld re-composition of voids is a later brick\n");
         return;
     }
-    if (total_parts > WELD_PART_CAP) {
+    const int part_cap = physics_world_composite_cap (w);
+    if (total_parts > part_cap) {
         printf ("[weld] refused: %d active parts exceed the %d-part cap — both bodies kept\n",
-                total_parts, WELD_PART_CAP);
+                total_parts, part_cap);
         return;
     }
-    mig_part parts [WELD_PART_CAP];
-    float fr_s [WELD_PART_CAP], fr_k [WELD_PART_CAP], rest [WELD_PART_CAP];
+    mig_part parts [mpe_composite_max_parts];
+    float fr_s [mpe_composite_max_parts], fr_k [mpe_composite_max_parts],
+          rest [mpe_composite_max_parts];
     int count = 0;
     weld_collect_parts (w, a, parts, &count, fr_s, fr_k, rest);
     weld_collect_parts (w, b, parts, &count, fr_s, fr_k, rest);

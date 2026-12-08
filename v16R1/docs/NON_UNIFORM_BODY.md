@@ -6,10 +6,13 @@
 > them. Target train: **v16S**. MFS (FTC robotics) is the first consumer;
 > MPE ships the framework by default.
 >
-> Status: DESIGN RECORD, nothing implemented. Commit as the train-opening
-> document on the v16R1 head, in the same move the v15S → v16R1 cutover
-> opened shape work. The RELEASE_POLICY v15R3 feature-freeze line is
-> superseded by this charter (see §11).
+> Status: implementation record / original charter. The MIG mass/composite/
+> void/hull + CAD scope described here is implemented and gated in the
+> current tree; preserved historical notes below (such as §1 pre-implementation
+> “what cannot be expressed”) describe the starting point, not current
+> capability. Remaining non-goals are §11; known current limits live in
+> `v16R1/KNOWN_LIMITATIONS.md`. The RELEASE_POLICY v15R3 feature-freeze line
+> was superseded by this charter (see §11).
 
 ---
 

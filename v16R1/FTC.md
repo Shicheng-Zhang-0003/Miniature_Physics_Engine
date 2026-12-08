@@ -208,7 +208,7 @@ Terminal: `ftc biobuzz [build|spawn]`, `ftc biobuzz enter red|blue`,
 
 | Issue | Status |
 |---|---|
-| `tank` red (14/17 MFS) | **Resolved** — green in the 2026-11-13 suite run (37/37 gated) |
+| `tank` red (14/17 MFS) | **Resolved** — green in the 2026-11-29 suite run (38/38 gated) |
 | `drive_directions`, `odometry_yaw` red | **Resolved** — green in the 2026-11-13 suite run |
 | Jointed air-spin limit cycle | Contained by bearing damping + diode+slew; documented frontier |
 | MOTOR-III observer limit cycle | Documented; driven path is a limit cycle at −61.3% |
@@ -219,8 +219,8 @@ Terminal: `ftc biobuzz [build|spawn]`, `ftc biobuzz enter red|blue`,
 
 ## 7. Verification
 
-`build_tests.sh` — `mfs_suite --all` (**37 gated**) + build gates + ungated
-diagnostics. **Status 2026-11-13: 37/37 green.** FTC module battery
+`build_tests.sh` — `mfs_suite --all` (**38 gated**) + build gates + ungated
+diagnostics. **Status 2026-11-29: 38/38 green.** FTC module battery
 (hot-plug plugin): **gated pass=5 fail=0**, 12 ungated info-diags; an ASan
 build of the same battery runs clean (the plugin's single
 `mpe_module_desc_t` ODR complaint is benign/by design — set

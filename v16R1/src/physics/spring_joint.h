@@ -6,7 +6,9 @@
 #include "../core/physics_world.h"
 #include "spring_joint_types.h"
 #include <stdint.h>
+#ifndef MPE_HEADLESS
 #include <epoxy/gl.h>
+#endif
 /* Spring pool lives in physics_world (per-world state). The functions below
  * take the owning world explicitly; legacy single-world callers pass the
  * primary world. No file-scope pool remains. */
@@ -27,5 +29,7 @@ void apply_spring_forces_world (physics_world *world, rigidbody *bodies, int bod
 void apply_spring_forces_world_dt (physics_world *world, rigidbody *bodies, int body_count, float dt);
 /* Canonical per-tick spring entry (see spring_joint_types.h). */
 void mpe_springs_apply (physics_world *world, float dt);
+#ifndef MPE_HEADLESS
 void spring_joint_render (GLuint shader_program, math4 view_matrix, math4 projection_matrix);
+#endif
 #endif

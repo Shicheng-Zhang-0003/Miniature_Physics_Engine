@@ -23,6 +23,7 @@
 #include "../physics/spring_joint.h"
 #include "../ecosystem/mpe_ecosystem.h"
 #include "../ecosystem/mfs/modules/ftc/ftc_fleet.h"
+#include "../cad/cad_menu_logic.h"
 #include "tui_headless.h"
 #include <ctype.h>
 #include <errno.h>
@@ -46,6 +47,14 @@ float tui_cam_yaw = 0.0f, tui_cam_pitch = 0.0f;
 
 static unsigned long tui_tick = 0;
 static float tui_dt = 1.0f / 60.0f;
+
+/* Headless CAD sector: no GTK, no graphics output. CAD model truth remains
+ * cad_editor.c + cad_menu_logic.c; terminal commands are only control. */
+static cad_design tui_cad;
+static int tui_cad_ready = 0;
+static void tui_cad_ensure(void) {
+    if (!tui_cad_ready) { cad_design_init(&tui_cad); tui_cad_ready = 1; }
+}
 
 /* ------------------------------------------------------------------ */
 /* MIG spec store (WP4 headless parity) — per-session named table of
@@ -97,21 +106,12 @@ void tui_camera_forward (vector3 *out) {
 /* ------------------------------------------------------------------ */
 /* Inspection helpers                                                 */
 /* ------------------------------------------------------------------ */
-static const char *tui_obj_type_name (object_type t) {
-    switch (t) {
-        case object_sphere: return "sphere";
-        case object_cube:   return "cube  ";
-        case object_cylinder: return "cylind";
-        case object_custom: return "custom";
-        default: return "?";
-    }
-}
 static void tui_print_object (physics_world *w, int index) {
     rigidbody *rb = &w->bodies[index];
     const char *mode = rb->static_state ? "static" : (rb->is_sleeping ? "sleep" : "awake");
     printf ("obj %-3d id=%-5u %-7s %-6s mass=%-7.3f pos=(% .3f,% .3f,% .3f) "
             "vel=(% .3f,% .3f,% .3f) ang=(% .3f,% .3f,% .3f) fr=(%.3f,%.3f) res=%.3f\n",
-            index, rb->object_id, tui_obj_type_name(rb->type), mode, rb->mass,
+            index, rb->object_id, mpe_object_type_name (rb, 0), mode, rb->mass,
             rb->position.x, rb->position.y, rb->position.z,
             rb->velocity.x, rb->velocity.y, rb->velocity.z,
             rb->angular_velocity.x, rb->angular_velocity.y, rb->angular_velocity.z,
@@ -179,7 +179,8 @@ static void cmd_help (physics_world *w, int argc, char **argv) {
     printf ("  system : help exit quit echo date whoami hostname id pwd ls ll cat status\n");
     printf ("  object : touch ps stat rm mv ln cp chown chmod kill\n");
     printf ("  config : env export config\n");
-    printf ("  scene  : mount umount mkfs fsck\n");
+    printf ("  scene  : mkfs fsck mig save/load; cad ...\n");
+    printf ("  cad    : status clear add key describe preview report save load build (no graphics output)\n");
     printf ("  module : mod ls|load|unload|attach|detach|use-broadphase|use-solver <name|builtin>\n");
     printf ("  eco    : eco attach|detach|command\n");
     printf ("  ftc    : ftc spawn [x y z [preset]] | telemetry | drive <l> <r> | mec <f> <s> <r> | select <i>\n");
@@ -349,7 +350,13 @@ static void cmd_cp (physics_world *w, int argc, char **argv) {
     int idx = -1;
     if (s->type == object_sphere) idx = physics_world_add_sphere(w, s->radius, s->mass, pos);
     else if (s->type == object_cube) idx = physics_world_add_cube(w, s->half_extensions, pos, s->mass);
-    else idx = physics_world_add_cylinder(w, s->radius, s->cylinder_half_length, s->mass, pos);
+    else if (s->type == object_hull) {
+        /* Catalog hulls keep their kind and (s,h) stamps. The old fallback
+         * rebuilt every non-primitive as a cylinder, so `cp` silently changed
+         * the body type (and clamped an ellipsoid's half-length to 0.5). */
+        idx = physics_world_add_hull(w, (mpe_hull_shape_kind) s->hull_kind,
+                                     (double) s->hull_size_s, (double) s->hull_size_h, s->mass, pos);
+    } else idx = physics_world_add_cylinder(w, s->radius, s->cylinder_half_length, s->mass, pos);
     if (idx < 0) { printf ("cp: pool full\n"); return; }
     rigidbody *d = &w->bodies[idx];
     d->colour = s->colour; d->restitution = s->restitution;
@@ -821,7 +828,7 @@ static void cmd_mig_load (physics_world *w, int argc, char **argv) {
     (void)w;
     if (argc < 3) { printf ("mig load: usage: mig load <file>\n"); return; }
     mig_spec spec;
-    int rc = mig_spec_parse_file (argv [2], 16, &spec);
+    int rc = mig_spec_parse_file (argv [2], MIG_SPEC_MAX_PARTS, &spec);
     if (rc != mig_spec_ok) {
         printf ("mig: load rejected (code %d)\n", rc);
         return;
@@ -840,12 +847,14 @@ static void cmd_mig_save (physics_world *w, int argc, char **argv) {
     if (idx < 0) { printf ("mig: no such spec '%s'\n", argv [2]); return; }
     char path [512];
     snprintf (path, sizeof (path), "./%s.spec", argv [2]);
-    char buf [8192];
-    size_t n = mig_spec_emit_normalized (&tui_mig_store [idx].spec, buf, sizeof (buf));
+    size_t n = 0;
+    char *buf = mig_spec_emit_alloc (&tui_mig_store [idx].spec, &n);
+    if (!buf) { printf ("mig: failed to emit spec '%s'\n", argv [2]); return; }
     FILE *f = fopen (path, "w");
-    if (!f) { printf ("mig: cannot open '%s'\n", path); return; }
+    if (!f) { free (buf); printf ("mig: cannot open '%s'\n", path); return; }
     fwrite (buf, 1, n, f);
     fclose (f);
+    free (buf);
     printf ("mig: saved spec '%s' -> %s (%d parts)\n", argv [2], path,
             tui_mig_store [idx].spec.count);
 }
@@ -855,10 +864,12 @@ static void cmd_mig_show (physics_world *w, int argc, char **argv) {
     if (argc < 3) { printf ("mig show: usage: mig show <name>\n"); return; }
     int idx = tui_mig_store_find (argv [2]);
     if (idx < 0) { printf ("mig: no such spec '%s'\n", argv [2]); return; }
-    char buf [8192];
-    size_t n = mig_spec_emit_normalized (&tui_mig_store [idx].spec, buf, sizeof (buf));
-    if (n > 0 && buf [n - 1] != '\n') { buf [n++] = '\n'; buf [n] = '\0'; }
+    size_t n = 0;
+    char *buf = mig_spec_emit_alloc (&tui_mig_store [idx].spec, &n);
+    if (!buf) { printf ("mig: failed to emit spec '%s'\n", argv [2]); return; }
     fputs (buf, stdout);
+    if (n == 0 || buf [n - 1] != '\n') { fputc ('\n', stdout); }
+    free (buf);
 }
 
 static void cmd_mig_list (physics_world *w, int argc, char **argv) {
@@ -871,6 +882,41 @@ static void cmd_mig_list (physics_world *w, int argc, char **argv) {
                 tui_mig_store [i].spec.count);
     }
     if (!any) { printf ("(no specs)\n"); }
+}
+
+static void cmd_cad (physics_world *w, int argc, char **argv) {
+    tui_cad_ensure();
+    if (argc < 2 || strcmp(argv[1],"help")==0) {
+        printf("cad: status | clear | name TOKEN | add sphere|cube|cylinder [args] | key PAGE KEY | describe PAGE\n"
+               "cad: preview | report | save PATH | load PATH | build\n"
+               "cad: no graphics output; CAD model is cad_editor + cad_menu_logic\n");
+        return;
+    }
+    const char *sub=argv[1];
+    if (strcmp(sub,"status")==0) { printf("cad parts=%d selected=%d ready=%d\n",tui_cad.count,tui_cad.selected,tui_cad_ready); return; }
+    if (strcmp(sub,"clear")==0) { cad_design_init(&tui_cad); tui_cad_ready=1; printf("cad: cleared\n"); return; }
+    if (strcmp(sub,"name")==0) { if(argc<3){printf("cad name TOKEN\n");return;} int rc=cad_set_name(&tui_cad,argv[2]); printf("cad name rc=%d\n",rc); return; }
+    if (strcmp(sub,"add")==0) {
+        if (argc<3) { printf("cad add: usage cad add sphere|cube|cylinder [args]\n"); return; }
+        int rc=cad_bad_arg;
+        if (strcmp(argv[2],"sphere")==0) rc=cad_add_sphere(&tui_cad, argc>3?(float)atof(argv[3]):0.5f, (vector3){0,0,0});
+        else if (strcmp(argv[2],"cube")==0) rc=cad_add_cube(&tui_cad, (vector3){argc>3?(float)atof(argv[3]):0.5f,argc>4?(float)atof(argv[4]):0.5f,argc>5?(float)atof(argv[5]):0.5f}, (vector3){0,0,0});
+        else if (strcmp(argv[2],"cylinder")==0) rc=cad_add_cylinder(&tui_cad,argc>3?(float)atof(argv[3]):0.5f,argc>4?(float)atof(argv[4]):0.5f,(vector3){0,0,0});
+        printf("cad add rc=%d parts=%d\n",rc,tui_cad.count); return;
+    }
+    if (strcmp(sub,"key")==0) {
+        if (argc<4) { printf("cad key: usage cad key PAGE KEY\\n"); return; }
+        char status[256]; int page=atoi(argv[2]); int key=argv[3][0]; memset(status,0,sizeof(status));
+        cad_menu_action action=cad_menu_action_for_key(page,key); int rc=cad_menu_apply(&tui_cad,action,status,sizeof(status));
+        cad_menu_settle_selection(&tui_cad); printf("cad key rc=%d action=%d %s parts=%d\n",rc,(int)action,status,tui_cad.count); return;
+    }
+    if (strcmp(sub,"describe")==0) { char buf[4096]; int page=argc>2?atoi(argv[2]):7; cad_menu_describe(page,buf,sizeof(buf)); fputs(buf,stdout); printf("\n"); return; }
+    if (strcmp(sub,"preview")==0) { char *buf=(char*)malloc(CAD_PREVIEW_MIN_CAP); if(!buf){printf("cad preview: oom\n");return;} int rc=cad_preview(&tui_cad,buf,CAD_PREVIEW_MIN_CAP); fputs(buf,stdout); printf("\ncad preview rc=%d\n",rc); free(buf); return; }
+    if (strcmp(sub,"report")==0) { char *buf=(char*)malloc(CAD_MENU_REPORT_MIN_CAP); if(!buf){printf("cad report: oom\n");return;} memset(buf,0,CAD_MENU_REPORT_MIN_CAP); int rc=cad_menu_analysis_report(&tui_cad,buf,CAD_MENU_REPORT_MIN_CAP); fputs(buf,stdout); printf("\ncad report rc=%d\n",rc); free(buf); return; }
+    if (strcmp(sub,"save")==0) { if(argc<3){printf("cad save PATH\n");return;} int rc=cad_save(&tui_cad,argv[2]); printf("cad save rc=%d\n",rc); return; }
+    if (strcmp(sub,"load")==0) { if(argc<3){printf("cad load PATH\n");return;} int spec_err=0; int maxp=w&&w->cfg?w->cfg->composite.max_parts:CAD_MAX_PARTS; int rc=cad_load(&tui_cad,argv[2],maxp,&spec_err); printf("cad load rc=%d spec_err=%d parts=%d\n",rc,spec_err,tui_cad.count); return; }
+    if (strcmp(sub,"build")==0) { mig_part parts[CAD_MAX_PARTS]; mig_bridge bridge; memset(parts,0,sizeof(parts)); memset(&bridge,0,sizeof(bridge)); int rc=cad_build(&tui_cad,parts,&bridge); printf("cad build rc=%d parts=%d\n",rc,bridge.count); return; }
+    printf("cad: unknown subcommand '%s'\n",sub);
 }
 
 static void cmd_mig (physics_world *w, int argc, char **argv) {
@@ -1037,6 +1083,7 @@ static shell_cmd g_cmds[] = {
     {"eco","eco attach|detach|command","ecosystem bundle commands",cmd_eco},
     {"ftc","ftc spawn|telemetry|drive|mec|aim|select","FTC robotics",cmd_ftc},
     {"mig","mig load|save|show|list","MIG spec authoring (WP4)",cmd_mig},
+    {"cad","cad status|clear|name|add|key|describe|preview|report|save|load|build","headless terminal CAD engine, no graphics output",cmd_cad},
     {"step","step [N]","advance N ticks (default 1)",cmd_step},
     {"run","run [N]","advance N ticks (default 600)",cmd_run},
     {"tick","tick","advance one tick",cmd_tick},

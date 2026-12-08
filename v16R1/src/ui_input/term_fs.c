@@ -128,12 +128,21 @@ void cmd_touch (int argc, char **argv) {
     for (int argument_index = 1; argument_index < argc; argument_index++) {
         if (argv [argument_index][0] == '-') { continue; }
         if ((argc > 1) && (strstr (argv [1], "robot"))) {
-            term_err ("mpe: touch: unknown type 'robot' (types: sph, cube, cyl)\n");
+            term_err ("mpe: touch: unknown type 'robot' (types: sph, cube, cyl, prism, pyr4, pyr3, icosa, ell)\n");
             return;
-        } object_type spawn_type = object_sphere;
-        if (strstr (argv [argument_index], "cyl")) { spawn_type = object_cylinder; } else if (strstr (argv [argument_index], "cube")) {
-            spawn_type = object_cube;
-        } int created_index = term_create_object (spawn_type);
+        }
+        const char *token = argv [argument_index];
+        const int named_hull = mpe_hull_kind_from_name (token);
+        int created_index = -1;
+        if (strstr (token, "cyl")) {
+            created_index = term_create_object (object_cylinder);
+        } else if (strstr (token, "cube")) {
+            created_index = term_create_object (object_cube);
+        } else if (named_hull >= 0) {
+            created_index = term_create_hull ((mpe_hull_shape_kind) named_hull);
+        } else {
+            created_index = term_create_object (object_sphere);
+        }
         if (created_index >= 0) { term_printf ("term_ok", "/obj/%d\n", created_index); }
     }
 }

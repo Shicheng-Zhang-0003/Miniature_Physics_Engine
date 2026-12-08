@@ -1,9 +1,25 @@
+/* Portable POSIX scene persistence: expose POSIX.1-2008 + XSI declarations
+ * for mkstemp/fchmod/fdopen/fsync/O_DIRECTORY/O_NOFOLLOW when callers use
+ * -std=c11/c17/c2x instead of gnu11.  Windows uses mpe_platform shims. */
+#ifndef _WIN32
+#ifndef _POSIX_C_SOURCE
+#define _POSIX_C_SOURCE 200809L
+#endif
+#ifndef _XOPEN_SOURCE
+#define _XOPEN_SOURCE 700
+#endif
+#ifndef _DEFAULT_SOURCE
+#define _DEFAULT_SOURCE
+#endif
+#endif
+
 /* GTK4-PREP: zero GUI headers in scene. */
 #include "scene_saving.h"
 #include "core/mpe_platform.h"
 #include "scene_crc.h"
 #include "../core/physics_world.h"
 #include "../core/rigidbody.h"
+#include "../core/mig_hull.h"
 #include "../config/mpe_config.h"
 #include "../config/mpe_constants.h"
 #include "../physics/spring_joint_types.h"
@@ -18,9 +34,10 @@
 #include <unistd.h>
 #endif
 #include <sys/stat.h>
-/* Scene format v201: v200 plus a composite-bodies section (MIG WP3).
+/* Scene format v203: v202 plus a hull-bodies section. This codec writes
+ * v203; the frozen mpe_version macro in mpe_constants.h stays 202.
  * Layout (all integers/floats LE):
- *   u32 magic ("MPE3"), u32 version (201), u32 body_count,
+ *   u32 magic ("MPE3"), u32 version (203), u32 body_count,
  *   bodies[]: u32 type, f32 mass, radius, half_length,
  *     half_extents xyz, position xyz, velocity xyz, angular_velocity xyz,
  *     orientation wxyz, colour xyz, restitution, fric_s, fric_k,
@@ -41,16 +58,52 @@
  *     u32 limits_enabled, f32 limit_min, limit_max,
  *   u32 rope_count, ropes[]: u32 type, id_a, id_b,
  *     anchor_a xyz, anchor_b xyz, f32 rest_length,
- *   u32 composite_count (v201 only),
+ *   u32 composite_count (v201+),
  *   composites[]: u32 owner_object_id, u32 active_part_count,
  *     parts[]: u32 part_type, f32 radius, half_length,
  *       half_extents xyz, position xyz (WORLD), orientation wxyz (WORLD),
  *       f32 mass, fric_s, fric_k, restitution,
+ *       u32 is_void (v202+),
+ *   u32 hull_count (v203 only),
+ *   hulls[]: u32 owner_object_id, u32 kind, f32 size_s, f32 size_h,
+ *     u32 analytic, f32 radius,
+ *     u32 vert_base, vert_count, face_base, face_count,
  *   u32 crc32 (IEEE, over every preceding byte).
- * v200 files are the same layout WITHOUT the composite section; the
- * sectioned reader accepts both. Older versions (<=153) keep their
- * native-order legacy reader in scene_load.c; the saver only ever
- * writes the current version. */
+ * Hull records carry the body's catalog kind and the (s,h) spawn stamps
+ * already stored on it; the loader rebuilds through physics_world_add_hull
+ * so mass/COM/inertia/radius are engine truth. The pool slices are saved
+ * for audit provenance only — no geometry is invented from them. v200-v202
+ * files have no hull section and still reject type 5 as corruption. */
+/* Scene-codec-only version bump: mpe_constants.h is frozen for this brick. */
+#define MPE_SCENE_VERSION_HULL 203
+static int scene_hull_expected_counts (int kind, int *verts, int *faces) {
+    switch (kind) {
+    case mpe_hull_shape_prism:      *verts = MIG_HULL_PRISM_VERTS;   *faces = MIG_HULL_PRISM_FACES;   return 1;
+    case mpe_hull_shape_pyr4:       *verts = MIG_HULL_PYR4_VERTS;    *faces = MIG_HULL_PYR4_FACES;    return 1;
+    case mpe_hull_shape_pyr3:       *verts = MIG_HULL_PYR3_VERTS;    *faces = MIG_HULL_PYR3_FACES;    return 1;
+    case mpe_hull_shape_icosa:      *verts = MIG_HULL_ICOSA_VERTS;   *faces = MIG_HULL_ICOSA_FACES;   return 1;
+    case mpe_hull_shape_ellipsoid:  *verts = MIG_HULL_ELL_VERTS;     *faces = MIG_HULL_ELL_FACES;     return 1;
+    default: return 0;
+    }
+}
+static int scene_hull_body_valid (const physics_world *world, const rigidbody *rb) {
+    int expected_verts = 0, expected_faces = 0;
+    if ((!world) || (!rb) || (rb -> type != object_hull)) { return 0; }
+    if (!scene_hull_expected_counts (rb -> hull_kind, &expected_verts, &expected_faces)) { return 0; }
+    if ((rb -> hull_vert_count != expected_verts) || (rb -> hull_face_count != expected_faces) ||
+        (rb -> hull_vert_base < 0) || (rb -> hull_face_base < 0) ||
+        ((long) rb -> hull_vert_base + (long) rb -> hull_vert_count > (long) world -> hull_vert_count) ||
+        ((long) rb -> hull_face_base + (long) rb -> hull_face_count > (long) world -> hull_face_count)) {
+        return 0;
+    }
+    if (!isfinite (rb -> hull_size_s) || !isfinite (rb -> hull_size_h) || !(rb -> hull_size_s > 0.0f)) { return 0; }
+    /* add_hull ignores h for the icosahedron; every other kind needs it. */
+    if ((rb -> hull_kind != mpe_hull_shape_icosa) && !(rb -> hull_size_h > 0.0f)) { return 0; }
+    if (rb -> hull_analytic != (rb -> hull_kind == mpe_hull_shape_ellipsoid ? 1 : 0)) { return 0; }
+    if (!isfinite (rb -> radius) || (rb -> radius < 0.01f) || (rb -> radius > 100.0f)) { return 0; }
+    if (!isfinite (rb -> mass) || (rb -> mass < 1e-4f) || (rb -> mass > 1e6f)) { return 0; }
+    return 1;
+}
 static int save_vec3 (FILE *f, uint32_t *crc, vector3 v) {return scene_wfloat (f, crc, v.x) && scene_wfloat (f, crc, v.y) && scene_wfloat (f, crc, v.z);}
 static int save_quat (FILE *f, uint32_t *crc, vector4 q) {
     return scene_wfloat (f, crc, q.w) && scene_wfloat (f, crc, q.x) && scene_wfloat (f, crc, q.y) &&
@@ -125,13 +178,11 @@ int save_scene (const char *file_destination_path) {
             }
         }
     }
-    /* MIG WP2.6 2.6.5: hull persistence is a later brick — refuse loudly
-     * rather than writing a type tag the loader vetoes as corruption.
-     * Fail at save time with the live scene still intact (SVF convention). */
+    /* v203 hull preflight: an unsaveable live hull must fail here with the
+     * scene intact (SVF convention), not write a file the loader vetoes. */
     for (int svf_i = 0; svf_i < world -> body_count; svf_i++) {
-        if (world -> bodies [svf_i].type == object_hull) {
-            fprintf (stderr, "Error SVF06: body %d is an object_hull; hull persistence is not implemented; scene NOT saved\n",
-                     svf_i);
+        if ((world -> bodies [svf_i].type == object_hull) && (!scene_hull_body_valid (world, &world -> bodies [svf_i]))) {
+            fprintf (stderr, "Error SVF06: body %d has invalid hull state; scene NOT saved\n", svf_i);
             return 0;
         }
     } char tmp_template [520];
@@ -158,7 +209,7 @@ int save_scene (const char *file_destination_path) {
     } uint32_t crc = 0xFFFFFFFFu;
     int ok = 1;
     ok = ok && scene_w32 (f, &crc, (uint32_t) mpe_magic);
-    ok = ok && scene_w32 (f, &crc, (uint32_t) mpe_version);
+    ok = ok && scene_w32 (f, &crc, (uint32_t) MPE_SCENE_VERSION_HULL);
     ok = ok && scene_w32 (f, &crc, (uint32_t) (physics_world_get_primary () -> body_count));
     for (int i = 0; ok && (i < (physics_world_get_primary () -> body_count)); i++) {
         rigidbody *rb = &(physics_world_get_primary () -> bodies) [i];
@@ -339,6 +390,30 @@ int save_scene (const char *file_destination_path) {
              * have no such field; the loader gates on version. */
             ok = ok && scene_w32 (f, &crc, wp3_part -> is_void ? 1u : 0u);
         }
+    }
+    /* MIG hull persistence (scene v203): the envelope already carries type
+     * tag, id/generation, pose, materials and flags. This section carries
+     * the catalog kind plus the (s,h) stamps add_hull wrote on the body —
+     * the only faithful respawn inputs. Pool slices go out verbatim as
+     * provenance; the loader never reconstructs geometry from them. */
+    int hull_count = 0;
+    for (int i = 0; i < (physics_world_get_primary () -> body_count); i++) {
+        if ((physics_world_get_primary () -> bodies) [i].type == object_hull) { hull_count++; }
+    }
+    ok = ok && scene_w32 (f, &crc, (uint32_t) hull_count);
+    for (int i = 0; ok && (i < (physics_world_get_primary () -> body_count)); i++) {
+        rigidbody *rb = &(physics_world_get_primary () -> bodies) [i];
+        if (rb -> type != object_hull) { continue; }
+        ok = ok && scene_w32 (f, &crc, rb -> object_id);
+        ok = ok && scene_w32 (f, &crc, (uint32_t) rb -> hull_kind);
+        ok = ok && scene_wfloat (f, &crc, rb -> hull_size_s);
+        ok = ok && scene_wfloat (f, &crc, rb -> hull_size_h);
+        ok = ok && scene_w32 (f, &crc, rb -> hull_analytic ? 1u : 0u);
+        ok = ok && scene_wfloat (f, &crc, rb -> radius);
+        ok = ok && scene_w32 (f, &crc, (uint32_t) rb -> hull_vert_base);
+        ok = ok && scene_w32 (f, &crc, (uint32_t) rb -> hull_vert_count);
+        ok = ok && scene_w32 (f, &crc, (uint32_t) rb -> hull_face_base);
+        ok = ok && scene_w32 (f, &crc, (uint32_t) rb -> hull_face_count);
     }
     /* Footer CRC over every preceding byte (finalize + raw LE append). */
     uint32_t final_crc = crc ^ 0xFFFFFFFFu;

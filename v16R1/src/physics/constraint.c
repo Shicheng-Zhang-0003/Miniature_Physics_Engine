@@ -7,9 +7,23 @@
 #include "../core/physics_world.h"
 #include "../config/mpe_constants.h"
 #include "../core/simd_math.h"
+bool constraint_revolute_motor_is_active (const revolute_params *p) {
+    return p && p -> motor_enabled && isfinite (p -> motor_target_speed) &&
+           isfinite (p -> motor_max_torque) && (p -> motor_max_torque >= 0.0f);
+}
+bool constraint_revolute_motor_can_drive (const revolute_params *p) {
+    return constraint_revolute_motor_is_active (p) && (p -> motor_max_torque > 0.0f);
+}
+void constraint_revolute_clear_warm (revolute_params *p) {
+    if (!p) { return; }
+    for (int i = 0; i < 5; i++) { p -> warm_acc [i] = 0.0f; p -> warm_seed [i] = 0.0f; }
+    p -> warm_valid = false;
+    p -> warm_pending = false;
+}
 void constraint_pool_init (struct physics_world *world) {
     if (!world) { return; }
     for (int i = 0; i < mpe_max_joints; i++) {
+        constraint_revolute_clear_warm (&world -> revolute_constraints [i].p.revolute);
         world -> revolute_constraints [i].is_active = false;
     } world -> revolute_constraint_count = 0;
 }
@@ -56,6 +70,7 @@ int constraint_add_revolute (struct physics_world *world, uint32_t id_a, uint32_
             world -> revolute_constraints [i].p.revolute.angle_initialized = false;
             world -> revolute_constraints [i].p.revolute.reference_axis_a = vector3_zero ();
             world -> revolute_constraints [i].p.revolute.reference_axis_b = vector3_zero ();
+            constraint_revolute_clear_warm (&world -> revolute_constraints [i].p.revolute);
             world -> revolute_constraints [i].is_active = true;
             world -> revolute_constraint_count++;
             return i;
@@ -66,6 +81,9 @@ void constraint_remove (struct physics_world *world, int index) {
     if (!world) { return; }
     if ((index < 0) || (index >= mpe_max_joints)) { return; }
     if (!world -> revolute_constraints [index].is_active) { return; }
+    if (world -> revolute_constraints [index].type == constraint_revolute) {
+        constraint_revolute_clear_warm (&world -> revolute_constraints [index].p.revolute);
+    }
     world -> revolute_constraints [index].is_active = false;
     world -> revolute_constraint_count--;
 }
@@ -185,8 +203,15 @@ void constraint_set_revolute_motor (struct physics_world *world, int index, bool
     if (!world -> revolute_constraints [index].is_active) { return; }
     if (world -> revolute_constraints [index].type != constraint_revolute) { return; }
     world -> revolute_constraints [index].p.revolute.motor_enabled = enabled;
-    world -> revolute_constraints [index].p.revolute.motor_target_speed = target_speed;
-    world -> revolute_constraints [index].p.revolute.motor_max_torque = max_torque;
+    /* Reject corrupt persisted/scripted values at the API boundary: NaN and
+     * negative torque must never become an unclamped motor row. */
+    world -> revolute_constraints [index].p.revolute.motor_target_speed =
+        isfinite (target_speed) ? target_speed : 0.0f;
+    world -> revolute_constraints [index].p.revolute.motor_max_torque =
+        (isfinite (max_torque) && max_torque >= 0.0f) ? max_torque : 0.0f;
+    world -> revolute_constraints [index].p.revolute.motor_torque_banked = 0.0f;
+    world -> revolute_constraints [index].p.revolute.motor_impulse_budget_used = 0.0f;
+    constraint_revolute_clear_warm (&world -> revolute_constraints [index].p.revolute);
 }
 void constraint_set_revolute_axes (struct physics_world *world, int index, vector3 axis_a, vector3 axis_b) {
     if (!world) { return; }
@@ -199,6 +224,7 @@ void constraint_set_revolute_axes (struct physics_world *world, int index, vecto
     world -> revolute_constraints [index].p.revolute.axis_b = (vector3_length_squared (axis_b) > 1e-12f)
         ? vector3_normalisation (axis_b)
         : world -> revolute_constraints [index].p.revolute.axis_a;
+    constraint_revolute_clear_warm (&world -> revolute_constraints [index].p.revolute);
 }
 void constraint_set_revolute_limits (struct physics_world *world, int index, bool enabled, float limit_min_rad,
                                      float limit_max_rad) {
@@ -220,6 +246,7 @@ void constraint_set_revolute_limits (struct physics_world *world, int index, boo
         world -> revolute_constraints [index].p.revolute.reference_axis_a = vector3_zero ();
         world -> revolute_constraints [index].p.revolute.reference_axis_b = vector3_zero ();
     }
+    constraint_revolute_clear_warm (&world -> revolute_constraints [index].p.revolute);
 } /* Prismatic joint setters */
 void constraint_set_prismatic_axes (struct physics_world *world, int index, vector3 axis_a, vector3 axis_b) {
     if (!world) { return; }
@@ -261,8 +288,10 @@ void constraint_set_prismatic_motor (struct physics_world *world, int index, boo
     if (!world -> revolute_constraints [index].is_active) { return; }
     if (world -> revolute_constraints [index].type != constraint_prismatic) { return; }
     world -> revolute_constraints [index].p.prismatic.motor_enabled = enabled;
-    world -> revolute_constraints [index].p.prismatic.motor_target_speed = target_speed;
-    world -> revolute_constraints [index].p.prismatic.motor_max_force = max_force;
+    world -> revolute_constraints [index].p.prismatic.motor_target_speed =
+        isfinite (target_speed) ? target_speed : 0.0f;
+    world -> revolute_constraints [index].p.prismatic.motor_max_force =
+        (isfinite (max_force) && max_force >= 0.0f) ? max_force : 0.0f;
 }
 int constraint_pool_capacity (void) {return mpe_max_joints;}
 const constraint *constraint_pool_at (const struct physics_world *world, int index) {
@@ -294,11 +323,16 @@ static void constraint_dispatch (struct physics_world *world, float dt, bool mot
          * written straight to the accumulator (no force-wake trip), so a
          * sleeping robot would otherwise never hear its own drive. */
         if (motors_pass) {
-            if ((c -> type == constraint_revolute) && (c -> p.revolute.motor_enabled)) {
-                rigidbody_wake (body_a);
-                rigidbody_wake (body_b);
+            /* Only a motor that can actually exert torque/force keeps bodies
+             * awake; a disabled or zero-capacity motor is a no-op. */
+            bool can_drive = false;
+            if (c -> type == constraint_revolute) {
+                can_drive = constraint_revolute_motor_can_drive (&c -> p.revolute);
+            } else if (c -> type == constraint_prismatic) {
+                can_drive = c -> p.prismatic.motor_enabled && isfinite (c -> p.prismatic.motor_target_speed) &&
+                            isfinite (c -> p.prismatic.motor_max_force) && (c -> p.prismatic.motor_max_force > 0.0f);
             }
-            if ((c -> type == constraint_prismatic) && (c -> p.prismatic.motor_enabled)) {
+            if (can_drive) {
                 rigidbody_wake (body_a);
                 rigidbody_wake (body_b);
             }
@@ -306,15 +340,15 @@ static void constraint_dispatch (struct physics_world *world, float dt, bool mot
             if ((!islands_body_awake (world, body_a)) && (!islands_body_awake (world, body_b))) { continue; }
         }
         if (c -> type == constraint_revolute) {
-            if (motors_pass) { revolute_apply_motor (&c -> p.revolute, body_a, body_b, dt, mpe_world_cfg (world)); } else { revolute_solve (&c -> p.revolute, body_a, body_b, dt, mpe_world_cfg (world)); }
+            if (motors_pass) { revolute_apply_motor (&c -> p.revolute, body_a, body_b, dt, mpe_world_step_cfg (world)); } else { revolute_solve (&c -> p.revolute, body_a, body_b, dt, mpe_world_step_cfg (world)); }
         } else if (c -> type == constraint_fixed) {
-            if (!motors_pass) { fixed_solve (&c -> p.fixed, body_a, body_b, dt, mpe_world_cfg (world)); }
+            if (!motors_pass) { fixed_solve (&c -> p.fixed, body_a, body_b, dt, mpe_world_step_cfg (world)); }
         } else if (c -> type == constraint_distance) {
-            if (!motors_pass) { distance_solve (&c -> p.distance, body_a, body_b, dt, mpe_world_cfg (world)); }
+            if (!motors_pass) { distance_solve (&c -> p.distance, body_a, body_b, dt, mpe_world_step_cfg (world)); }
         } else if (c -> type == constraint_prismatic) {
-            if (motors_pass) { prismatic_apply_motor (&c -> p.prismatic, body_a, body_b, dt, mpe_world_cfg (world)); } else { prismatic_solve (&c -> p.prismatic, body_a, body_b, dt, mpe_world_cfg (world)); }
+            if (motors_pass) { prismatic_apply_motor (&c -> p.prismatic, body_a, body_b, dt, mpe_world_step_cfg (world)); } else { prismatic_solve (&c -> p.prismatic, body_a, body_b, dt, mpe_world_step_cfg (world)); }
         } else if (c -> type == constraint_rope) {
-            if (!motors_pass) { rope_solve (&c -> p.rope, body_a, body_b, dt, mpe_world_cfg (world)); }
+            if (!motors_pass) { rope_solve (&c -> p.rope, body_a, body_b, dt, mpe_world_step_cfg (world)); }
         }
     }
 }
@@ -332,7 +366,13 @@ void constraint_pre_step_all (struct physics_world *world, float dt) {
         rigidbody *ba = find_body_by_id_cached (world, c -> body_id_a);
         rigidbody *bb = find_body_by_id_cached (world, c -> body_id_b);
         if ((!ba) || (!bb)) { continue; }
-        if (c -> type == constraint_revolute) { revolute_pre_step (&c -> p.revolute, ba, bb, dt, mpe_world_cfg (world)); } else if (c -> type == constraint_prismatic) { prismatic_pre_step (&c -> p.prismatic, ba, bb, dt, mpe_world_cfg (world)); }
+        if ((!islands_body_awake (world, ba)) && (!islands_body_awake (world, bb))) {
+            /* A sleeping island has no rows to warm: stale seeds must not be
+             * promoted on a later wake. */
+            if (c -> type == constraint_revolute) { constraint_revolute_clear_warm (&c -> p.revolute); }
+            continue;
+        }
+        if (c -> type == constraint_revolute) { revolute_pre_step (&c -> p.revolute, ba, bb, dt, mpe_world_step_cfg (world)); } else if (c -> type == constraint_prismatic) { prismatic_pre_step (&c -> p.prismatic, ba, bb, dt, mpe_world_step_cfg (world)); }
     }
 }
 int constraint_get_active_ids (const struct physics_world *world, uint32_t *ids_a, uint32_t *ids_b, int capacity) {
@@ -357,13 +397,22 @@ void constraint_correct_axis_drift_all (struct physics_world *world, float dt) {
         rigidbody *body_b = find_body_by_id_cached (world, c -> body_id_b);
         if ((!body_a) || (!body_b)) { continue; }
         if ((!islands_body_awake (world, body_a)) && (!islands_body_awake (world, body_b))) { continue; }
-        if (c -> type == constraint_revolute) { revolute_correct_axis_drift (&c -> p.revolute, body_a, body_b, dt, mpe_world_cfg (world)); } else if (c -> type == constraint_fixed) {
+        if (c -> type == constraint_revolute) { revolute_correct_axis_drift (&c -> p.revolute, body_a, body_b, dt, mpe_world_step_cfg (world)); } else if (c -> type == constraint_fixed) {
             /* TRUTH: weld angular drift corrected once per tick (see header). */
-            fixed_correct_angular_drift (&c -> p.fixed, body_a, body_b, dt, mpe_world_cfg (world));
+            fixed_correct_angular_drift (&c -> p.fixed, body_a, body_b, dt, mpe_world_step_cfg (world));
         }
     }
 }
 void constraint_apply_motors (struct physics_world *world, float dt) {
-    if (!(dt > 0.0f)) { return; }
+    if (!world || !(dt > 0.0f) || !isfinite (dt)) { return; }
+    /* Reset once per tick, before the feedforward pass. Every subsequent
+     * revolute_solve() in this tick draws from the same cumulative budget;
+     * resetting later would turn solver iterations into fresh motors. */
+    for (int i = 0; i < mpe_max_joints; i++) {
+        constraint *c = &world -> revolute_constraints [i];
+        if (!c -> is_active || (c -> type != constraint_revolute)) { continue; }
+        c -> p.revolute.motor_torque_banked = 0.0f;
+        c -> p.revolute.motor_impulse_budget_used = 0.0f;
+    }
     constraint_dispatch (world, dt, true);
 }

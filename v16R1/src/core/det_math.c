@@ -14,8 +14,8 @@
 #include <stdint.h>
 /* FIX-AUDIT-DESPOT: _Atomic process-wide counters (see header). RELAXED
  * ordering: telemetry only, no happens-before needed. */
-_Atomic unsigned long det_fallback_pow_count = 0;
-_Atomic unsigned long det_fallback_trig_count = 0;
+MPE_ATOMIC_TYPE(unsigned long) det_fallback_pow_count = 0;
+MPE_ATOMIC_TYPE(unsigned long) det_fallback_trig_count = 0;
 #ifdef MPE_HAS_GNUC_ATTR
 #define MPE_ATOMIC_STORE(p, v) __atomic_store_n ((p), (v), __ATOMIC_RELAXED)
 #define MPE_ATOMIC_ADD(p, v) __atomic_fetch_add ((p), (v), __ATOMIC_RELAXED)

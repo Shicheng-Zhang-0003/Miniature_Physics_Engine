@@ -106,21 +106,22 @@ static int mpe_bond (void *ctx, int a, int b) {
     uint32_t id_a = c->world->bodies [ia].object_id;
     uint32_t id_b = c->world->bodies [ib].object_id;
     /* Phase 1: update-or-create. Reuse an existing spring joint between
-     * these two bodies, refreshing L0 to the current separation. */
-    int ji = find_spring_by_ids (c->world, id_a, id_b);
-    if (ji >= 0) {
-        c->world->spring_joints [ji].equilibrium_length =
-            vector3_length (vector3_subtraction (c->world->bodies [ib].position,
-                                                 c->world->bodies [ia].position));
-        c->nbonds++;
-        return 0;
-    }
+     * these two bodies, refreshing L0 to the current separation. The old
+     * update branch wrote the length BEFORE checking finiteness, so a
+     * corrupt position poisoned the stored rest length; validate once and
+     * use the same value for both branches. */
     vector3 d = vector3_subtraction (c->world->bodies [ib].position,
                                      c->world->bodies [ia].position);
     float len = vector3_length (d);
     if (!isfinite (len)) {
         c->failed = 1;
         return -1;
+    }
+    int ji = find_spring_by_ids (c->world, id_a, id_b);
+    if (ji >= 0) {
+        c->world->spring_joints [ji].equilibrium_length = len;
+        c->nbonds++;
+        return 0;
     }
     /* k=0, c=0: force-free by construction, still rendered. */
     int j = add_joint_by_ids (c->world, id_a, id_b, len, 0.0f, 0.0f);

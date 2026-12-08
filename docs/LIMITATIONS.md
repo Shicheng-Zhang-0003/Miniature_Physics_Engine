@@ -4,16 +4,18 @@ See [`v16R1/KNOWN_LIMITATIONS.md`](../v16R1/KNOWN_LIMITATIONS.md) for the
 complete, honest list. Headlines:
 
 - **Warm start:** cold by default (stable across all regimes). Damped
-  warm-start is experimental — faster convergence at low iteration counts
-  but unstable under extreme gravity/friction/restitution.
+  warm-start and compression-only seeding are opt-in experiments — faster
+  convergence at low iteration counts but unstable under extreme
+  gravity/friction/restitution.
 - **Hull bodies (WP2.6):** the five exact-coordinate catalog polyhedra
   only — no mesh import. Consumption is gated on `composite.hull`
   (default 0; in the GUI the toggle lives on the Spawner Menu's Hull
-  Settings screen). Hull bodies render but scene save refuses them
-  (SVF06).
-- **CCD:** translation-only for volume-object pairs; floor plane includes
-  rotational lowest-point velocity. Rotation-only tunneling between
-  arbitrary volumes is unsolved.
+  Settings screen). Hull bodies render and persist in scene v203; older
+  scene formats still refuse type 5 (SVF06).
+- **CCD:** translation-only for volume-object pairs by default; floor plane
+  includes rotational lowest-point velocity. Rotation-only tunneling between
+  arbitrary volumes has opt-in conservative guards (`solver.ccd_rotation_guard`,
+  `timestep.integration_substeps`) but no exact swept-rotational TOI.
 - **Multithreading:** per-body work, CCD, pair-local collision detection, and
   solver sweeps across independent islands use `MPE_THREADS`; shared-body
   contact preparation and joint solving remain serial. MSVC `/fp:strict`

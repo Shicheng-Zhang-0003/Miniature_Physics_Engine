@@ -74,6 +74,19 @@ typedef struct {
     float mass; /* explicit kg, or density kg/m^3 when density mode */
 } mig_part;
 
+/* Optional authored surface for one mig_part — the spec's v1 `material`
+ * and `colour` fields, kept SEPARATE from the frozen geometry record so
+ * every existing mig_part initializer and the compose contract stay
+ * untouched. has_material = 0 means "engine body defaults for this
+ * primitive type"; has_colour = 0 means "the parent body colour". The
+ * engine validates before copying anything into a pool record. */
+typedef struct {
+    int has_material;
+    float friction_static, friction_kinetic, restitution;
+    int has_colour;
+    vector3 colour;
+} mig_part_surface;
+
 typedef struct {
     double mass;   /* kg (double truth; float boundary lands downstream) */
     vector3 com;   /* assembly frame; floats by house struct convention */

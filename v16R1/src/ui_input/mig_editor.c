@@ -21,6 +21,7 @@
 #include "mouse_lock.h"
 #include <gtk/gtk.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <math.h>
 
@@ -488,9 +489,9 @@ static void editor_update_readouts (void) {
 
 static void editor_save_spec (void) {
     if (!editor_has_spec) { return; }
-    char buf [8192];
-    size_t n = mig_spec_emit_normalized (&editor_spec, buf, sizeof (buf));
-    if (n == 0 || n >= sizeof (buf)) {
+    size_t n = 0;
+    char *buf = mig_spec_emit_alloc (&editor_spec, &n);
+    if (!buf) {
         term_err ("mpe: mig editor: failed to emit normalized spec\n");
         return;
     }
@@ -498,13 +499,15 @@ static void editor_save_spec (void) {
     snprintf (path, sizeof (path), "./.mig_editor_%s.spec", editor_spec_name);
     FILE *f = fopen (path, "w");
     if (!f) {
+        free (buf);
         term_err ("mpe: mig editor: cannot write temp spec\n");
         return;
     }
     fwrite (buf, 1, n, f);
     fclose (f);
+    free (buf);
     mig_spec parsed;
-    int rc = mig_spec_parse_file (path, 16, &parsed);
+    int rc = mig_spec_parse_file (path, MIG_SPEC_MAX_PARTS, &parsed);
     remove (path);
     if (rc != mig_spec_ok) {
         term_err ("mpe: mig editor: edited spec rejected (code ");

@@ -37,6 +37,7 @@
  */
 #include "mpe_test.h"
 #include "../cad/cad_editor.h"
+#include "../cad/cad_menu_logic.h"
 #include "../cad/cad_view_math.h"
 #include "../core/rigidbody.h"
 #include "../core/physics_world.h"
@@ -44,6 +45,31 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+/* Test-only spec writer: failures are visible through the parse checks
+ * that follow, so no extra assertion machinery is needed here. */
+static void cad_gate_write_spec (const char *path, const char *text) {
+    FILE *f = fopen (path, "wb");
+    if (!f) { return; }
+    fputs (text, f);
+    fclose (f);
+}
+
+/* Axis-aligned cube coverage: subtracted slabs are cubes in the assembly
+ * frame, so this is an independent witness of WHERE material was removed. */
+static int cad_gate_point_covered (const cad_design *d, vector3 p) {
+    for (int i = 0; i < d -> count; i++) {
+        const mig_part *part = &d -> parts [i];
+        if ((part -> type != mig_part_cube) &&
+            (part -> type != mig_part_void_cube)) { continue; }
+        if (fabsf (p.x - part -> position.x) <= part -> half_extensions.x + 1e-5f &&
+            fabsf (p.y - part -> position.y) <= part -> half_extensions.y + 1e-5f &&
+            fabsf (p.z - part -> position.z) <= part -> half_extensions.z + 1e-5f) {
+            return 1;
+        }
+    }
+    return 0;
+}
 
 /* Pointer to the start of line n (0-based) of a '\n'-separated buffer. */
 static const char *cad_gate_line (const char *buffer, int n) {
@@ -201,8 +227,12 @@ int mpe_t_cad_editor_model (void) {
     MPE_CHECK (&t, cad_set_name (NULL, "x") == cad_null);
     MPE_CHECK (&t, cad_set_snap (NULL, 1.0f) == cad_null);
     MPE_CHECK (&t, cad_snap_all (NULL) == cad_null);
-    /* THE WITNESS: not one verb above changed a single byte. */
-    MPE_CHECK (&t, memcmp (&d, &ref, sizeof (d)) == 0);
+    /* THE WITNESS: the battery's successful add/delete pair restores all
+     * AUTHORED bytes. Undo stack contents are per-design bookkeeping and
+     * legitimately differ after that pair, so compare the authored prefix
+     * (which includes the group-id pool). The refusal lines above still
+     * pin their named errors individually. */
+    MPE_CHECK (&t, memcmp (&d, &ref, sizeof (cad_design_state)) == 0);
 
     /* ---- 3. move / set_position + the snap MODE (snapping is a mode, not
      * a verb: every position write lands on a step multiple while on) ---- */
@@ -1130,6 +1160,118 @@ int mpe_t_cad_subtract_void (void) {
     return t.failures;
 }
 
+/* MIG subtract pose/mass regression (2026-12-01):
+ *   cad_subtract_pose — the subtract verbs author voids in the ASSEMBLY
+ *   frame and cut the target in ITS OWN local frame. Before this gate a
+ *   moved target compared world void coordinates against local half
+ *   extents (or cut at the origin), a rotated target ignored orientation
+ *   entirely, and an explicit-mass target copied its full kilograms onto
+ *   every slab (n slabs -> n x the authored weight). Oracles here are
+ *   closed-form volumes and densities, never the function under test. */
+int mpe_t_cad_subtract_pose (void) {
+    mpe_test_t t;
+    mpe_test_begin (&t, "cad_subtract_pose");
+    mpe_clamp_counters_reset ();
+
+    /* ---- 1. moved target: void centre is assembly-frame --------------- */
+    {
+        cad_design d;
+        cad_design_init (&d);
+        MPE_CHECK (&t, cad_add_cube (&d, (vector3) {1.0f, 1.0f, 1.0f},
+                                     (vector3) {2.0f, 3.0f, -1.0f}) == cad_ok);
+        /* The world origin is outside this target (local (-2,-3,1)). */
+        MPE_CHECK (&t, cad_subtract_box (&d, 0, (vector3) {0.0f, 0.0f, 0.0f},
+                                         (vector3) {0.5f, 0.5f, 0.5f}) == cad_bad_dims);
+        MPE_CHECK (&t, d.count == 1);
+        MPE_CHECK (&t, cad_subtract_box (&d, 0, (vector3) {2.0f, 3.0f, -1.0f},
+                                         (vector3) {0.5f, 0.5f, 0.5f}) == cad_ok);
+        MPE_CHECK (&t, d.count == 6);
+        double vol = 0.0;
+        MPE_CHECK (&t, cad_measure_volume (&d, &vol) == cad_ok);
+        MPE_CHECK_NEAR (&t, vol, 7.0, 1e-5, "moved target slab volume");
+        for (int i = 0; i < d.count; i++) {
+            const mig_part *p = &d.parts [i];
+            MPE_CHECK (&t, fabsf (p -> position.x - 2.0f) + p -> half_extensions.x <= 1.0f + 1e-5f);
+            MPE_CHECK (&t, fabsf (p -> position.y - 3.0f) + p -> half_extensions.y <= 1.0f + 1e-5f);
+            MPE_CHECK (&t, fabsf (p -> position.z + 1.0f) + p -> half_extensions.z <= 1.0f + 1e-5f);
+        }
+        MPE_CHECK (&t, cad_undo (&d) == cad_ok);
+        MPE_CHECK (&t, d.count == 1 && d.parts [0].position.x == 2.0f &&
+                       d.parts [0].position.y == 3.0f && d.parts [0].position.z == -1.0f);
+    }
+
+    /* ---- 2. rotated target: local (+0.5,0,0) void -> 5 slabs -------- */
+    {
+        cad_design d;
+        cad_design_init (&d);
+        MPE_CHECK (&t, cad_add_cube (&d, (vector3) {1.0f, 1.0f, 1.0f},
+                                     (vector3) {0.0f, 0.0f, 0.0f}) == cad_ok);
+        MPE_CHECK (&t, cad_rotate_degrees (&d, 0, 1, 90.0f) == cad_ok);
+        /* R_y(90) maps local +X to world -Z, so the authored assembly
+         * point (0,0,-0.5) is local (+0.5,0,0): touches the +X face. */
+        MPE_CHECK (&t, cad_subtract_box (&d, 0, (vector3) {0.0f, 0.0f, -0.5f},
+                                         (vector3) {0.5f, 0.5f, 0.5f}) == cad_ok);
+        MPE_CHECK (&t, d.count == 5);
+        double vol = 0.0;
+        MPE_CHECK (&t, cad_measure_volume (&d, &vol) == cad_ok);
+        MPE_CHECK_NEAR (&t, vol, 7.0, 1e-5, "rotated target slab volume");
+        /* Every slab keeps the target's orientation, so transforming its
+         * world centre back to the local frame must leave it inside the
+         * target's local box. */
+        const vector4 q = d.parts [0].orientation;
+        const vector4 inv = {q.w, -q.x, -q.y, -q.z};
+        for (int i = 0; i < d.count; i++) {
+            const mig_part *p = &d.parts [i];
+            MPE_CHECK_NEAR (&t, p -> orientation.w, q.w, 1e-6, "slab keeps target qw");
+            MPE_CHECK_NEAR (&t, p -> orientation.y, q.y, 1e-6, "slab keeps target qy");
+            const vector3 lc = vector4_rotate_to_vector3 (inv, p -> position);
+            MPE_CHECK (&t, fabsf (lc.x) + p -> half_extensions.x <= 1.0f + 1e-5f);
+            MPE_CHECK (&t, fabsf (lc.y) + p -> half_extensions.y <= 1.0f + 1e-5f);
+            MPE_CHECK (&t, fabsf (lc.z) + p -> half_extensions.z <= 1.0f + 1e-5f);
+        }
+        /* Density 1000: (8 - 1) m^3 -> 7000 kg through the build seam. */
+        mig_part out [16];
+        mig_bridge br;
+        MPE_CHECK (&t, cad_build (&d, out, &br) == cad_ok);
+        MPE_CHECK_NEAR (&t, br.totals.mass, 7000.0, 1e-2, "rotated target mass");
+    }
+
+    /* ---- 3. explicit target: mass must not multiply by slab count ---- */
+    {
+        cad_design d;
+        cad_design_init (&d);
+        MPE_CHECK (&t, cad_add_cube (&d, (vector3) {1.0f, 1.0f, 1.0f},
+                                     (vector3) {0.0f, 0.0f, 0.0f}) == cad_ok);
+        MPE_CHECK (&t, cad_set_mass (&d, 0, mig_mass_mode_explicit, 60.0f) == cad_ok);
+        MPE_CHECK (&t, cad_subtract_box (&d, 0, (vector3) {0.0f, 0.0f, 0.0f},
+                                         (vector3) {0.5f, 0.5f, 0.5f}) == cad_ok);
+        MPE_CHECK (&t, d.count == 6);
+        /* Effective density 60/8 = 7.5 kg/m^3: remaining 7 m^3 = 52.5 kg. */
+        double sum = 0.0;
+        for (int i = 0; i < d.count; i++) {
+            const mig_part *p = &d.parts [i];
+            MPE_CHECK (&t, p -> mass_mode == mig_mass_mode_explicit);
+            const double pv = 8.0 * (double) p -> half_extensions.x *
+                                    (double) p -> half_extensions.y *
+                                    (double) p -> half_extensions.z;
+            MPE_CHECK_NEAR (&t, p -> mass, 7.5 * pv, 1e-4, "slab shares target density");
+            sum += (double) p -> mass;
+        }
+        MPE_CHECK_NEAR (&t, sum, 52.5, 1e-4, "explicit target remaining mass");
+        mig_part out [16];
+        mig_bridge br;
+        MPE_CHECK (&t, cad_build (&d, out, &br) == cad_ok);
+        MPE_CHECK_NEAR (&t, br.totals.mass, 52.5, 1e-4, "explicit target build mass");
+        MPE_CHECK (&t, cad_undo (&d) == cad_ok);
+        MPE_CHECK (&t, d.count == 1 && d.parts [0].mass_mode == mig_mass_mode_explicit &&
+                       d.parts [0].mass == 60.0f);
+    }
+
+    MPE_CHECK (&t, mpe_clamp_composite_total () == 0ul);
+    mpe_test_end (&t);
+    return t.failures;
+}
+
 /* ---- WP8: multi-level undo/redo, groups, mirror, align/distribute,
  * copy/paste, part properties, measurement ---------------------------- */
 int mpe_t_cad_wp8_model (void)
@@ -1172,12 +1314,25 @@ int mpe_t_cad_wp8_model (void)
         int gid = cad_group (&d);
         MPE_CHECK (&tc, gid > 0);
         MPE_CHECK (&tc, cad_group_members (&d, 0) == 1);
-        /* Add second part to same group by setting group_id directly? No - use API.
-         * Current API groups selected part only; to group multiple, select and assign same gid not exposed.
-         * Test what exists: ungroup returns ok, members becomes 0. */
+        /* The authoring half of groups: join through the API, never by
+         * poking group_id[]. A repeat group call must not burn a new id. */
+        MPE_CHECK (&tc, cad_group_join (&d, 1, gid) == cad_ok);
+        MPE_CHECK (&tc, cad_group_members (&d, 0) == 2);
+        MPE_CHECK (&tc, cad_group_join (&d, 1, gid) == cad_ok); /* idempotent */
+        MPE_CHECK (&tc, cad_group (&d) == gid); /* no pool leak */
+        /* A grouped edit reaches both members. */
+        MPE_CHECK (&tc, cad_move (&d, 0, (vector3) {1.0f, 0.0f, 0.0f}) == cad_ok);
+        MPE_CHECK (&tc, d.parts [0].position.x == 1.0f && d.parts [1].position.x == 2.0f);
+        MPE_CHECK (&tc, cad_undo_multi (&d) == cad_ok);
+        MPE_CHECK (&tc, d.parts [0].position.x == 0.0f && d.parts [1].position.x == 1.0f);
         MPE_CHECK (&tc, cad_ungroup (&d) == cad_ok);
         MPE_CHECK (&tc, cad_group_members (&d, 0) == 0);
-        MPE_CHECK (&tc, cad_ungroup (&d) == cad_ok); /* already ungrouped */
+        MPE_CHECK (&tc, cad_group_members (&d, 1) == 0);
+        /* Undo of ungroup restores membership AND the id pool. */
+        MPE_CHECK (&tc, cad_undo_multi (&d) == cad_ok);
+        MPE_CHECK (&tc, cad_group_members (&d, 0) == 2);
+        MPE_CHECK (&tc, cad_group_join (&d, 1, gid) == cad_ok);
+        MPE_CHECK (&tc, cad_ungroup (&d) == cad_ok);
     }
 
     /* Mirror. */
@@ -1205,9 +1360,12 @@ int mpe_t_cad_wp8_model (void)
         MPE_CHECK (&tc, cad_add_sphere (&d, 0.5f, (vector3) {0.0f, 0.0f, 0.0f}) == cad_ok);
         MPE_CHECK (&tc, cad_add_sphere (&d, 0.5f, (vector3) {2.0f, 0.0f, 0.0f}) == cad_ok);
         MPE_CHECK (&tc, cad_add_sphere (&d, 0.5f, (vector3) {5.0f, 0.0f, 0.0f}) == cad_ok);
-        /* Group them manually by assigning group_id. */
-        d.group_id [0] = 1; d.group_id [1] = 1; d.group_id [2] = 1;
+        /* Group through the public API — no direct group_id writes. */
         MPE_CHECK (&tc, cad_select (&d, 0) == cad_ok);
+        int agid = cad_group (&d);
+        MPE_CHECK (&tc, agid > 0);
+        MPE_CHECK (&tc, cad_group_join (&d, 1, agid) == cad_ok);
+        MPE_CHECK (&tc, cad_group_join (&d, 2, agid) == cad_ok);
         MPE_CHECK (&tc, cad_align (&d, 0, 1) == cad_ok); /* center */
         /* mean of 0,2,5 = 7/3 */
         MPE_CHECK (&tc, fabsf (d.parts [0].position.x - (7.0f / 3.0f)) < 1e-5f);
@@ -1254,6 +1412,1057 @@ int mpe_t_cad_wp8_model (void)
         MPE_CHECK (&tc, cad_measure_distance (&d, 0, 99) < 0.0f);
     }
 
+    /* ---- WP8 hardening: undo isolation, faithful paste, property
+     * persistence and the headless menu logic. These are the regressions
+     * the original shallow WP8 gate could not see. ------------------ */
+    {
+        cad_design a, b;
+        cad_design_init (&a);
+        cad_design_init (&b);
+        MPE_CHECK (&tc, cad_set_name (&a, "owner_a") == cad_ok);
+        MPE_CHECK (&tc, cad_set_name (&b, "owner_b") == cad_ok);
+        MPE_CHECK (&tc, cad_add_sphere (&a, 0.5f, (vector3) {0,0,0}) == cad_ok);
+        MPE_CHECK (&tc, cad_add_cube (&b, (vector3) {0.5f,0.5f,0.5f}, (vector3) {0,0,0}) == cad_ok);
+        int a_top = a.undo_top;
+        MPE_CHECK (&tc, cad_undo_multi (&a) == cad_ok);
+        MPE_CHECK (&tc, a.count == 0 && a.undo_top == a_top - 1);
+        /* A second design's history is untouched by the first's undo,
+         * and initializing/staging designs cannot wipe it either. */
+        MPE_CHECK (&tc, b.count == 1 && b.undo_top == 1);
+        MPE_CHECK (&tc, a.count == 0);
+        /* Selection and no-op dial writes do not consume undo slots. */
+        int top = a.undo_top;
+        MPE_CHECK (&tc, cad_select (&a, -1) == cad_ok);
+        MPE_CHECK (&tc, cad_set_snap (&a, 0.0f) == cad_ok);
+        MPE_CHECK (&tc, cad_snap_all (&a) == cad_ok);
+        MPE_CHECK (&tc, a.undo_top == top);
+        MPE_CHECK (&tc, cad_set_snap (&a, 0.25f) == cad_ok);
+        MPE_CHECK (&tc, a.undo_top == top + 1);
+        MPE_CHECK (&tc, cad_set_snap (&a, 0.25f) == cad_ok);
+        MPE_CHECK (&tc, a.undo_top == top + 1);
+    }
+
+    /* Faithful paste: colour/name/group identity survives, group ids are
+     * remapped, capacity/refusal takes no undo slot, and one paste is one
+     * undo step. */
+    {
+        cad_design d;
+        cad_design_init (&d);
+        MPE_CHECK (&tc, cad_add_sphere (&d, 0.5f, (vector3) {0,0,0}) == cad_ok);
+        MPE_CHECK (&tc, cad_add_cube (&d, (vector3) {0.5f,0.5f,0.5f}, (vector3) {1,0,0}) == cad_ok);
+        MPE_CHECK (&tc, cad_select (&d, 0) == cad_ok);
+        int gid = cad_group (&d);
+        MPE_CHECK (&tc, gid > 0);
+        MPE_CHECK (&tc, cad_group_join (&d, 1, gid) == cad_ok);
+        MPE_CHECK (&tc, cad_set_part_color (&d, 0, (vector3) {1.0f,0.25f,0.0f}) == cad_ok);
+        MPE_CHECK (&tc, cad_set_part_name (&d, 0, "copied") == cad_ok);
+        MPE_CHECK (&tc, cad_copy (&d) == cad_ok);
+        int top = d.undo_top;
+        MPE_CHECK (&tc, cad_paste (&d, (vector3) {0,0,2}) == cad_ok);
+        MPE_CHECK (&tc, d.count == 4 && d.undo_top == top + 1);
+        MPE_CHECK (&tc, d.group_id [2] > 0 && d.group_id [2] != gid);
+        MPE_CHECK (&tc, d.group_id [3] == d.group_id [2]);
+        vector3 col;
+        MPE_CHECK (&tc, cad_get_part_color (&d, 2, &col) == cad_ok);
+        MPE_CHECK (&tc, col.x == 1.0f && col.y == 0.25f && col.z == 0.0f);
+        char nm [MIG_SPEC_NAME_LEN];
+        MPE_CHECK (&tc, cad_get_part_name (&d, 2, nm, (int) sizeof (nm)) == cad_ok);
+        MPE_CHECK (&tc, strcmp (nm, "copied") == 0);
+        MPE_CHECK (&tc, d.parts [2].position.z == 2.0f);
+        /* Undo frees the remapped group id, so the pool is reusable. */
+        MPE_CHECK (&tc, cad_undo_multi (&d) == cad_ok);
+        MPE_CHECK (&tc, d.count == 2 && d.group_id [2] == -1);
+        MPE_CHECK (&tc, cad_group_join (&d, 1, gid) == cad_ok);
+
+        /* A refused paste (capacity) must not add an undo entry. */
+        d.max_parts = 3;
+        MPE_CHECK (&tc, cad_copy (&d) == cad_ok);
+        top = d.undo_top;
+        MPE_CHECK (&tc, cad_paste (&d, (vector3) {0,0,0}) == cad_full);
+        MPE_CHECK (&tc, d.undo_top == top && d.count == 2);
+    }
+
+    /* Per-part colour/name are SPEC truth, not editor-only truth. */
+    {
+        const char *tmpd = getenv ("TMPDIR");
+        const char *base = tmpd && tmpd [0] ? tmpd : "../../temp";
+        char path [512];
+        snprintf (path, sizeof (path), "%s/mpe_wp8_props.spec", base);
+        cad_design d, loaded;
+        cad_design_init (&d);
+        MPE_CHECK (&tc, cad_set_name (&d, "props") == cad_ok);
+        MPE_CHECK (&tc, cad_add_sphere (&d, 0.5f, (vector3) {0,0,0}) == cad_ok);
+        MPE_CHECK (&tc, cad_set_part_color (&d, 0, (vector3) {0.25f,0.5f,0.75f}) == cad_ok);
+        MPE_CHECK (&tc, cad_set_part_name (&d, 0, "author_nose") == cad_ok);
+        mig_spec s;
+        MPE_CHECK (&tc, cad_design_to_spec (&d, &s) == cad_ok);
+        MPE_CHECK (&tc, s.parts [0].has_colour && s.parts [0].colour_r == 0.25);
+        MPE_CHECK (&tc, s.parts [0].has_name && strcmp (s.parts [0].name, "author_nose") == 0);
+        MPE_CHECK (&tc, cad_save (&d, path) == cad_ok);
+        MPE_CHECK (&tc, cad_load (&loaded, path, 16, NULL) == cad_ok);
+        vector3 col;
+        char nm [MIG_SPEC_NAME_LEN];
+        MPE_CHECK (&tc, cad_get_part_color (&loaded, 0, &col) == cad_ok);
+        MPE_CHECK (&tc, col.x == 0.25f && col.y == 0.5f && col.z == 0.75f);
+        MPE_CHECK (&tc, cad_get_part_name (&loaded, 0, nm, (int) sizeof (nm)) == cad_ok);
+        MPE_CHECK (&tc, strcmp (nm, "author_nose") == 0);
+        /* v1 files with no name line still parse and stay unnamed. */
+        snprintf (path, sizeof (path), "%s/mpe_wp8_v1.spec", base);
+        FILE *f = fopen (path, "wb");
+        MPE_CHECK (&tc, f != NULL);
+        if (f) {
+            fputs ("mig v1_only\nframe assembly\npart 0 type sphere\n"
+                   "dims radius 0.5\npose 0 0 0 1 0 0 0\ndensity 1000\n", f);
+            fclose (f);
+        }
+        mig_spec v1;
+        MPE_CHECK (&tc, mig_spec_parse_file (path, 16, &v1) == mig_spec_ok);
+        MPE_CHECK (&tc, !v1.parts [0].has_name);
+        /* Illegal part names are rejected loudly, never silently clipped. */
+        snprintf (path, sizeof (path), "%s/mpe_wp8_badname.spec", base);
+        f = fopen (path, "wb");
+        MPE_CHECK (&tc, f != NULL);
+        if (f) {
+            fputs ("mig bad_name\nframe assembly\npart 0 type sphere\n"
+                   "dims radius 0.5\npose 0 0 0 1 0 0 0\ndensity 1000\n"
+                   "name bad!\n", f);
+            fclose (f);
+        }
+        MPE_CHECK (&tc, mig_spec_parse_file (path, 16, &v1) == mig_spec_bad_part_name);
+    }
+
+    /* Headless menu logic: key binding, navigation, and the verbs that
+     * used to be inert (place@0, repeat adds, group join, undo). */
+    {
+        cad_design d;
+        cad_design_init (&d);
+        MPE_CHECK (&tc, cad_set_name (&d, "menus") == cad_ok);
+        /* Opening digits are navigation in every page, never actions. */
+        MPE_CHECK (&tc, cad_menu_action_for_key (0, '7') == CAD_MENU_PAGE_SELECT_ACTION);
+        MPE_CHECK (&tc, cad_menu_action_for_key (CAD_MENU_PAGE_SELECTION, '7') == CAD_MENU_PAGE_SELECT_ACTION);
+        MPE_CHECK (&tc, cad_menu_navigation_page (CAD_MENU_PAGE_SELECT_ACTION) == CAD_MENU_PAGE_SELECTION);
+        MPE_CHECK (&tc, cad_menu_navigation_page (CAD_MENU_CLOSE) == 0);
+        MPE_CHECK (&tc, cad_menu_action_for_key (CAD_MENU_PAGE_ADD, 'Z') == CAD_MENU_ACTION_NONE);
+        /* Adds are NOT gated by a one-shot latch: three presses = three parts. */
+        MPE_CHECK (&tc, cad_menu_apply (&d, CAD_MENU_ADD_SPHERE, NULL, 0) == cad_ok);
+        MPE_CHECK (&tc, cad_menu_apply (&d, CAD_MENU_ADD_CUBE, NULL, 0) == cad_ok);
+        MPE_CHECK (&tc, cad_menu_apply (&d, CAD_MENU_ADD_CYLINDER, NULL, 0) == cad_ok);
+        MPE_CHECK (&tc, d.count == 3);
+        /* place@0 is a real position write, not cad_move(delta 0). */
+        MPE_CHECK (&tc, cad_select (&d, 0) == cad_ok);
+        MPE_CHECK (&tc, cad_set_position (&d, 0, (vector3) {4,0,0}) == cad_ok);
+        MPE_CHECK (&tc, cad_menu_apply (&d, CAD_MENU_SEL_PLACE_ORIGIN, NULL, 0) == cad_ok);
+        MPE_CHECK (&tc, d.parts [0].position.x == 0.0f);
+        /* Selection wraps and clearing is not an undoable edit. */
+        MPE_CHECK (&tc, cad_menu_apply (&d, CAD_MENU_SEL_NEXT, NULL, 0) == cad_ok);
+        MPE_CHECK (&tc, d.selected == 1);
+        int top = d.undo_top;
+        MPE_CHECK (&tc, cad_menu_apply (&d, CAD_MENU_SEL_CLEAR, NULL, 0) == cad_ok);
+        MPE_CHECK (&tc, d.selected == -1 && d.undo_top == top);
+        /* A group with no selection is an error, never a fake "id=3". */
+        char err_status [256];
+        MPE_CHECK (&tc, cad_menu_apply (&d, CAD_MENU_GROUP, err_status, sizeof (err_status)) == cad_bad_index);
+        MPE_CHECK (&tc, strstr (err_status, "rc=3") != NULL);
+        MPE_CHECK (&tc, cad_group (&d) == -cad_bad_index);
+        /* From a cleared selection, next selects the first part. */
+        MPE_CHECK (&tc, cad_menu_apply (&d, CAD_MENU_SEL_NEXT, NULL, 0) == cad_ok);
+        MPE_CHECK (&tc, d.selected == 0);
+        /* group -> join previous -> grouped move -> undo via the menu. */
+        MPE_CHECK (&tc, cad_select (&d, 0) == cad_ok);
+        char status [256];
+        MPE_CHECK (&tc, cad_menu_apply (&d, CAD_MENU_GROUP, status, sizeof (status)) == cad_ok);
+        MPE_CHECK (&tc, strstr (status, "id=") != NULL);
+        MPE_CHECK (&tc, cad_select (&d, 1) == cad_ok);
+        MPE_CHECK (&tc, cad_menu_apply (&d, CAD_MENU_GROUP_JOIN_PREV, NULL, 0) == cad_ok);
+        MPE_CHECK (&tc, cad_group_members (&d, 0) == 2);
+        MPE_CHECK (&tc, cad_menu_apply (&d, CAD_MENU_MOVE_POS_X, NULL, 0) == cad_ok);
+        MPE_CHECK (&tc, d.parts [0].position.x == 1.0f && d.parts [1].position.x == 1.0f);
+        MPE_CHECK (&tc, cad_menu_apply (&d, CAD_MENU_UNDO, NULL, 0) == cad_ok);
+        MPE_CHECK (&tc, d.parts [0].position.x == 0.0f && d.parts [1].position.x == 0.0f);
+        MPE_CHECK (&tc, cad_menu_apply (&d, CAD_MENU_REDO, NULL, 0) == cad_ok);
+        MPE_CHECK (&tc, d.parts [0].position.x == 1.0f);
+        /* menus never print per frame: describe is a pure buffer fill. */
+        char text [256];
+        cad_menu_describe (CAD_MENU_PAGE_SELECTION, text, sizeof (text));
+        MPE_CHECK (&tc, strstr (text, "CAD 7 Selection") == text);
+        cad_menu_describe (0, text, sizeof (text));
+        MPE_CHECK (&tc, strcmp (text, "CAD menus closed") == 0);
+    }
+
     mpe_test_end (&tc);
     return tc.failures;
+}
+
+
+/* ---- Phase 0 hardening: the defects the original gates could not see.
+ * Every check here is an independent witness (spec text, closed-form
+ * orientation, point coverage, undo-stack depth), never a restatement of
+ * the implementation's own arithmetic. ------------------------------- */
+int mpe_t_cad_hardening (void)
+{
+    mpe_test_t t;
+    mpe_test_begin (&t, "cad_hardening");
+    const char *tmpd = getenv ("TMPDIR");
+    const char *base = tmpd && tmpd [0] ? tmpd : "../../temp";
+    char path [512];
+
+    /* 1. void_cube is canonical spec truth and round-trips with its twin's
+     *    three dims. The old cube branch tested type==1 after normalizing
+     *    void_cube to the cube twin, so it misparsed hy/hz as cylinder dims. */
+    {
+        cad_design d, loaded;
+        cad_design_init (&d);
+        MPE_CHECK (&t, cad_set_name (&d, "voidcube") == cad_ok);
+        MPE_CHECK (&t, cad_add_void_cube (
+            &d, (vector3) {0.4f, 0.5f, 0.6f},
+            (vector3) {1.0f, 2.0f, 3.0f}) == cad_ok);
+        snprintf (path, sizeof (path), "%s/mpe_cad_voidcube.spec", base);
+        MPE_CHECK (&t, cad_save (&d, path) == cad_ok);
+        FILE *f = fopen (path, "rb");
+        MPE_CHECK (&t, f != NULL);
+        if (f) {
+            char text [1024];
+            size_t n = fread (text, 1, sizeof (text) - 1, f);
+            text [n] = '\0';
+            fclose (f);
+            MPE_CHECK (&t, strstr (text, "type void_cube") != NULL);
+            /* float 0.4 is not exactly representable: the canonical emitter
+             * prints the shortest ROUND-TRIP double, not the source literal.
+             * The load-back checks below pin the actual dims numerically. */
+            MPE_CHECK (&t, strstr (text, "dims hx ") != NULL);
+            MPE_CHECK (&t, strstr (text, " hy 0.5 hz ") != NULL);
+        }
+        cad_design_init (&loaded);
+        MPE_CHECK (&t, cad_load (&loaded, path, 16, NULL) == cad_ok);
+        MPE_CHECK (&t, loaded.count == 1);
+        MPE_CHECK (&t, loaded.parts [0].type == mig_part_void_cube);
+        MPE_CHECK (&t, fabsf (loaded.parts [0].half_extensions.x - 0.4f) < 1e-6f);
+        MPE_CHECK (&t, fabsf (loaded.parts [0].half_extensions.y - 0.5f) < 1e-6f);
+        MPE_CHECK (&t, fabsf (loaded.parts [0].half_extensions.z - 0.6f) < 1e-6f);
+    }
+
+    /* 2. The grammar says each field occurs at most once. The old parser
+     *    silently overwrote dims/pose/material, changing the authored body. */
+    {
+        const char *cases [] = {
+            "mig dup_dims\nframe assembly\npart 0 type sphere\n"
+            "dims radius 0.5\ndims radius 0.25\n"
+            "pose 0 0 0 1 0 0 0\ndensity 1000\n",
+            "mig dup_pose\nframe assembly\npart 0 type sphere\n"
+            "dims radius 0.5\npose 0 0 0 1 0 0 0\n"
+            "pose 1 0 0 1 0 0 0\ndensity 1000\n",
+            "mig dup_mat\nframe assembly\npart 0 type sphere\n"
+            "dims radius 0.5\npose 0 0 0 1 0 0 0\n"
+            "material mu_s 0.4 mu_k 0.3 rest 0.5\n"
+            "material mu_s 0.6 mu_k 0.4 rest 0.2\ndensity 1000\n"
+        };
+        mig_spec s;
+        for (int i = 0; i < 3; i++) {
+            snprintf (path, sizeof (path), "%s/mpe_cad_dup_field_%d.spec", base, i);
+            cad_gate_write_spec (path, cases [i]);
+            MPE_CHECK (&t, mig_spec_parse_file (path, 16, &s) == mig_spec_dup_kw);
+        }
+    }
+
+    /* 3. Emitter size-probe contract and a named file-I/O error. */
+    {
+        snprintf (path, sizeof (path), "%s/mpe_cad_probe.spec", base);
+        cad_gate_write_spec (path,
+            "mig probe\nframe assembly\npart 0 type sphere\n"
+            "dims radius 0.5\npose 0 0 0 1 0 0 0\ndensity 1000\n"
+            "name probe_part\ncolour 0.25 0.5 0.75\n");
+        mig_spec s;
+        MPE_CHECK (&t, mig_spec_parse_file (path, 16, &s) == mig_spec_ok);
+        char tiny [8];
+        memset (tiny, 'X', sizeof (tiny));
+        size_t need = mig_spec_emit_normalized (&s, tiny, sizeof (tiny));
+        MPE_CHECK (&t, need > sizeof (tiny));
+        MPE_CHECK (&t, tiny [0] == 'X' && tiny [7] == 'X'); /* wrote NOTHING */
+        char full [4096];
+        MPE_CHECK (&t, mig_spec_emit_normalized (&s, full, sizeof (full)) == need);
+        MPE_CHECK (&t, strstr (full, "name probe_part") != NULL);
+        MPE_CHECK (&t, strstr (full, "colour 0.25 0.5 0.75") != NULL);
+        int io_err = mig_spec_ok;
+        MPE_CHECK (&t, cad_load (NULL, "definitely/missing_hardening_file.spec",
+                                 16, &io_err) == cad_null);
+        MPE_CHECK (&t, io_err == mig_spec_ok); /* no design: no parse happened */
+        cad_design d;
+        cad_design_init (&d);
+        MPE_CHECK (&t, cad_load (&d, "definitely/missing_hardening_file.spec",
+                                 16, &io_err) == cad_spec_reject);
+        MPE_CHECK (&t, io_err == mig_spec_io);
+    }
+
+    /* 4. Authoring refuses colours the grammar cannot reload, and an empty
+     *    name really clears the v2 field (rather than being rejected). */
+    {
+        cad_design d;
+        cad_design_init (&d);
+        MPE_CHECK (&t, cad_set_name (&d, "props") == cad_ok);
+        MPE_CHECK (&t, cad_add_sphere (&d, 0.5f, (vector3) {0,0,0}) == cad_ok);
+        int top = d.undo_top;
+        MPE_CHECK (&t, cad_set_part_color (&d, 0, (vector3) {1.2f,0.0f,0.0f}) == cad_bad_colour);
+        MPE_CHECK (&t, cad_set_part_color (&d, 0, (vector3) {0.0f,-0.1f,0.0f}) == cad_bad_colour);
+        MPE_CHECK (&t, d.undo_top == top);
+        MPE_CHECK (&t, cad_set_part_color (&d, 0, (vector3) {1.0f,0.0f,0.0f}) == cad_ok);
+        MPE_CHECK (&t, cad_set_part_name (&d, 0, "tagged") == cad_ok);
+        MPE_CHECK (&t, cad_set_part_name (&d, 0, "") == cad_ok);
+        mig_spec s;
+        MPE_CHECK (&t, cad_design_to_spec (&d, &s) == cad_ok);
+        MPE_CHECK (&t, !s.parts [0].has_name);
+        MPE_CHECK (&t, s.parts [0].has_colour && s.parts [0].colour_r == 1.0);
+    }
+
+    /* 5. Capacity refusal happens BEFORE the subtract snapshot. */
+    {
+        cad_design d;
+        cad_design_init (&d);
+        MPE_CHECK (&t, cad_add_cube (&d, (vector3) {1.0f,1.0f,1.0f},
+                                     (vector3) {0,0,0}) == cad_ok);
+        for (int i = 0; i < 62; i++) {
+            MPE_CHECK (&t, cad_add_sphere (&d, 0.05f,
+                (vector3) {(float) i, 0.0f, 0.0f}) == cad_ok);
+        }
+        MPE_CHECK (&t, d.count == 63);
+        int top = d.undo_top;
+        MPE_CHECK (&t, cad_subtract_box (&d, 0, (vector3) {0,0,0},
+                                         (vector3) {0.2f,0.2f,0.2f}) == cad_full);
+        MPE_CHECK (&t, d.count == 63 && d.undo_top == top);
+    }
+
+    /* 6. Sphere subtraction honours the authored centre and refuses a void
+     *    that pokes outside the target cube (the old code cut at target 0). */
+    {
+        cad_design d;
+        cad_design_init (&d);
+        MPE_CHECK (&t, cad_add_cube (&d, (vector3) {1.0f,1.0f,1.0f},
+                                     (vector3) {0,0,0}) == cad_ok);
+        int top = d.undo_top;
+        MPE_CHECK (&t, cad_subtract_sphere (&d, 0,
+            (vector3) {0.9f,0.0f,0.0f}, 0.25f) == cad_bad_dims);
+        MPE_CHECK (&t, d.count == 1 && d.undo_top == top);
+        MPE_CHECK (&t, cad_subtract_sphere (&d, 0,
+            (vector3) {0.5f,0.0f,0.0f}, 0.25f) == cad_ok);
+        MPE_CHECK (&t, d.count == 6);
+        MPE_CHECK (&t, cad_gate_point_covered (&d, (vector3) {0.0f,0.0f,0.0f}));
+        MPE_CHECK (&t, !cad_gate_point_covered (&d, (vector3) {0.5f,0.0f,0.0f}));
+    }
+
+    /* 7. Mirror transforms orientation as well as position. Independent
+     *    witness: the local +X axle of a Z-90 cube flips Y sign. */
+    {
+        cad_design d;
+        cad_design_init (&d);
+        MPE_CHECK (&t, cad_add_cube (&d, (vector3) {1.0f,0.5f,0.25f},
+                                     (vector3) {1.0f,0.0f,0.0f}) == cad_ok);
+        MPE_CHECK (&t, cad_select (&d, 0) == cad_ok);
+        MPE_CHECK (&t, cad_rotate_degrees (&d, 0, 2, 90.0f) == cad_ok);
+        vector3 axle_before = vector4_rotate_to_vector3 (d.parts [0].orientation,
+                                                          (vector3) {1,0,0});
+        MPE_CHECK (&t, axle_before.y > 0.99f);
+        MPE_CHECK (&t, cad_mirror (&d, 0) == cad_ok);
+        vector3 axle_after = vector4_rotate_to_vector3 (d.parts [0].orientation,
+                                                         (vector3) {1,0,0});
+        MPE_CHECK (&t, axle_after.y < -0.99f);
+        MPE_CHECK (&t, d.parts [0].position.x == -1.0f);
+    }
+
+    /* 8. Align/distribute use real oriented faces, not centre points.
+     *    Three cubes with DIFFERENT half-widths expose the difference. */
+    {
+        cad_design d;
+        cad_design_init (&d);
+        MPE_CHECK (&t, cad_add_cube (&d, (vector3) {0.5f,0.5f,0.5f},
+                                     (vector3) {0.0f,0.0f,0.0f}) == cad_ok);
+        MPE_CHECK (&t, cad_add_cube (&d, (vector3) {1.0f,0.5f,0.5f},
+                                     (vector3) {5.0f,0.0f,0.0f}) == cad_ok);
+        MPE_CHECK (&t, cad_add_cube (&d, (vector3) {0.25f,0.5f,0.5f},
+                                     (vector3) {12.0f,0.0f,0.0f}) == cad_ok);
+        MPE_CHECK (&t, cad_select (&d, 0) == cad_ok);
+        int gid = cad_group (&d);
+        MPE_CHECK (&t, gid > 0);
+        MPE_CHECK (&t, cad_group_join (&d, 1, gid) == cad_ok);
+        MPE_CHECK (&t, cad_group_join (&d, 2, gid) == cad_ok);
+        MPE_CHECK (&t, cad_align (&d, 0, 0) == cad_ok); /* min faces */
+        MPE_CHECK (&t, fabsf (d.parts [0].position.x - 0.0f) < 1e-5f);
+        MPE_CHECK (&t, fabsf (d.parts [1].position.x - 0.5f) < 1e-5f);
+        MPE_CHECK (&t, fabsf (d.parts [2].position.x + 0.25f) < 1e-5f);
+        /* Restore the authored layout: distribute preserves the CURRENT
+         * outer faces, not the pre-align layout. */
+        d.parts [0].position.x = 0.0f;
+        d.parts [1].position.x = 5.0f;
+        d.parts [2].position.x = 12.0f;
+        MPE_CHECK (&t, cad_distribute (&d, 0) == cad_ok);
+        MPE_CHECK (&t, fabsf (d.parts [0].position.x - 0.0f) < 1e-4f);
+        MPE_CHECK (&t, fabsf (d.parts [1].position.x - 6.125f) < 1e-4f);
+        MPE_CHECK (&t, fabsf (d.parts [2].position.x - 12.0f) < 1e-4f);
+        /* Equal FACE gaps: 0.5->5.125 and 7.125->11.75 are both 4.625. */
+        MPE_CHECK (&t, fabsf ((d.parts [1].position.x - 1.0f) -
+                              (d.parts [0].position.x + 0.5f) - 4.625f) < 1e-4f);
+        MPE_CHECK (&t, fabsf ((d.parts [2].position.x - 0.25f) -
+                              (d.parts [1].position.x + 1.0f) - 4.625f) < 1e-4f);
+    }
+
+    mpe_test_end (&t);
+    return t.failures;
+}
+
+
+/* ---- Phase 1: explicit multi-selection, editor flags, richer
+ * transforms and analysis. Every oracle below is an independent closed
+ * form or a direct engine helper (mig_part_mass), never the verb's own
+ * arithmetic. ------------------------------------------------------- */
+int mpe_t_cad_phase1 (void)
+{
+    mpe_test_t t;
+    mpe_test_begin (&t, "cad_phase1");
+    const char *tmpd = getenv ("TMPDIR");
+    const char *base = tmpd && tmpd [0] ? tmpd : "../../temp";
+    char path [512];
+
+    /* 1. The explicit mask overrides active+group. One move touches only
+     * the two selected parts, in ONE undo step. */
+    {
+        cad_design d;
+        cad_design_init (&d);
+        MPE_CHECK (&t, cad_set_name (&d, "phase1_multi") == cad_ok);
+        MPE_CHECK (&t, cad_add_sphere (&d, 0.5f, (vector3) {0,0,0}) == cad_ok);
+        MPE_CHECK (&t, cad_add_sphere (&d, 0.5f, (vector3) {2,0,0}) == cad_ok);
+        MPE_CHECK (&t, cad_add_sphere (&d, 0.5f, (vector3) {4,0,0}) == cad_ok);
+        MPE_CHECK (&t, cad_select_add (&d, 0) == cad_ok);
+        MPE_CHECK (&t, cad_select_add (&d, 2) == cad_ok);
+        MPE_CHECK (&t, cad_selection_count (&d) == 2);
+        MPE_CHECK (&t, cad_selection_first (&d) == 0);
+        MPE_CHECK (&t, cad_selection_contains (&d, 1) == 0);
+        MPE_CHECK (&t, cad_selection_contains (&d, 2) == 1);
+        /* index=1 is NOT selected, yet the mask governs the edit. */
+        MPE_CHECK (&t, cad_move (&d, 1, (vector3) {1,0,0}) == cad_ok);
+        MPE_CHECK (&t, d.parts [0].position.x == 1.0f);
+        MPE_CHECK (&t, d.parts [1].position.x == 2.0f);
+        MPE_CHECK (&t, d.parts [2].position.x == 5.0f);
+        MPE_CHECK (&t, cad_undo_multi (&d) == cad_ok);
+        MPE_CHECK (&t, d.parts [0].position.x == 0.0f &&
+                       d.parts [1].position.x == 2.0f &&
+                       d.parts [2].position.x == 4.0f);
+        /* Filters replace the mask without consuming an undo slot. */
+        MPE_CHECK (&t, cad_set_locked (&d, 1, 1) == cad_ok);
+        MPE_CHECK (&t, cad_set_visible (&d, 2, 0) == cad_ok);
+        int top = d.undo_top;
+        MPE_CHECK (&t, cad_select_filter (&d, CAD_SEL_FILTER_VISIBLE) == cad_ok);
+        MPE_CHECK (&t, cad_selection_count (&d) == 2);
+        MPE_CHECK (&t, cad_selection_contains (&d, 0) &&
+                       cad_selection_contains (&d, 1) &&
+                       !cad_selection_contains (&d, 2));
+        MPE_CHECK (&t, cad_select_filter (&d, CAD_SEL_FILTER_UNLOCKED) == cad_ok);
+        MPE_CHECK (&t, cad_selection_contains (&d, 2) &&
+                       !cad_selection_contains (&d, 1));
+        MPE_CHECK (&t, cad_select_filter (&d, CAD_SEL_FILTER_VOID) == cad_ok);
+        MPE_CHECK (&t, cad_selection_count (&d) == 0 && d.selected == -1);
+        MPE_CHECK (&t, cad_select_filter (&d, CAD_SEL_FILTER_SPHERE) == cad_ok);
+        MPE_CHECK (&t, cad_selection_count (&d) == 3);
+        MPE_CHECK (&t, d.undo_top == top);
+        char status [128];
+        MPE_CHECK (&t, cad_menu_apply (&d, CAD_MENU_SEL_CLEAR,
+                                       status, sizeof (status)) == cad_ok);
+        MPE_CHECK (&t, cad_selection_count (&d) == 0 && d.selected == -1);
+    }
+
+    /* 2. Locks refuse EVERY geometry/property verb, write-on-success.
+     *    The whole authored prefix is the witness. */
+    {
+        cad_design d;
+        cad_design_init (&d);
+        MPE_CHECK (&t, cad_set_name (&d, "phase1_lock") == cad_ok);
+        MPE_CHECK (&t, cad_add_sphere (&d, 0.5f, (vector3) {0,0,0}) == cad_ok);
+        MPE_CHECK (&t, cad_set_locked (&d, 0, 1) == cad_ok);
+        int v = -1;
+        MPE_CHECK (&t, cad_get_locked (&d, 0, &v) == cad_ok && v == 1);
+        MPE_CHECK (&t, cad_get_visible (&d, 0, &v) == cad_ok && v == 1);
+        cad_design_state ref;
+        memcpy (&ref, &d, sizeof (ref));
+        MPE_CHECK (&t, cad_move (&d, 0, (vector3) {1,0,0}) == cad_locked);
+        MPE_CHECK (&t, cad_set_position (&d, 0, (vector3) {1,0,0}) == cad_locked);
+        MPE_CHECK (&t, cad_rotate_degrees (&d, 0, 2, 30.0f) == cad_locked);
+        MPE_CHECK (&t, cad_rotate_about (&d, 0, 2, 30.0f,
+                                         (vector3) {0,0,0}) == cad_locked);
+        MPE_CHECK (&t, cad_scale (&d, 0, 2.0f) == cad_locked);
+        MPE_CHECK (&t, cad_set_dims_sphere (&d, 0, 1.0f) == cad_locked);
+        MPE_CHECK (&t, cad_set_mass (&d, 0, mig_mass_mode_density, 900.0f) == cad_locked);
+        MPE_CHECK (&t, cad_set_part_color (&d, 0, (vector3) {1,0,0}) == cad_locked);
+        MPE_CHECK (&t, cad_set_part_name (&d, 0, "tagged") == cad_locked);
+        MPE_CHECK (&t, cad_delete (&d, 0) == cad_locked);
+        MPE_CHECK (&t, cad_set_snap (&d, 0.5f) == cad_ok);
+        memcpy (&ref, &d, sizeof (ref));
+        MPE_CHECK (&t, cad_snap_all (&d) == cad_locked);
+        MPE_CHECK (&t, memcmp (&d, &ref, sizeof (ref)) == 0);
+        /* The lock toggle itself remains available, and undo restores it. */
+        MPE_CHECK (&t, cad_set_locked (&d, 0, 0) == cad_ok);
+        MPE_CHECK (&t, cad_move (&d, 0, (vector3) {1,0,0}) == cad_ok);
+        MPE_CHECK (&t, d.parts [0].position.x == 1.0f);
+        MPE_CHECK (&t, cad_undo_multi (&d) == cad_ok);
+        MPE_CHECK (&t, d.parts [0].position.x == 0.0f);
+        /* Undo restores the state at the MOVE, which was after the unlock. */
+        MPE_CHECK (&t, cad_get_locked (&d, 0, &v) == cad_ok && v == 0);
+        MPE_CHECK (&t, cad_undo_multi (&d) == cad_ok);
+        MPE_CHECK (&t, cad_get_locked (&d, 0, &v) == cad_ok && v == 1);
+    }
+
+    /* 3. Scale keeps primitive families; rotate-about moves positions
+     *    around an ASSEMBLY-frame pivot and composes orientation. */
+    {
+        cad_design d;
+        cad_design_init (&d);
+        MPE_CHECK (&t, cad_add_cube (&d, (vector3) {1,0.5f,0.25f},
+                                     (vector3) {0,0,0}) == cad_ok);
+        MPE_CHECK (&t, cad_add_sphere (&d, 0.5f, (vector3) {2,0,0}) == cad_ok);
+        MPE_CHECK (&t, cad_scale (&d, 0, 2.0f) == cad_ok);
+        MPE_CHECK (&t, d.parts [0].half_extensions.x == 2.0f &&
+                       d.parts [0].half_extensions.y == 1.0f &&
+                       d.parts [0].half_extensions.z == 0.5f);
+        MPE_CHECK (&t, d.parts [0].position.x == 0.0f); /* part-centred */
+        MPE_CHECK (&t, cad_scale (&d, 0, 0.0f) == cad_bad_dims);
+        MPE_CHECK (&t, cad_scale (&d, 0, -1.0f) == cad_bad_dims);
+        MPE_CHECK (&t, cad_select (&d, 1) == cad_ok);
+        MPE_CHECK (&t, cad_rotate_about (&d, 1, 2, 90.0f,
+                                         (vector3) {1,0,0}) == cad_ok);
+        MPE_CHECK (&t, fabsf (d.parts [1].position.x - 1.0f) < 1e-5f &&
+                       fabsf (d.parts [1].position.y - 1.0f) < 1e-5f &&
+                       fabsf (d.parts [1].position.z) < 1e-5f);
+        vector3 axle = vector4_rotate_to_vector3 (
+            d.parts [1].orientation, (vector3) {1,0,0});
+        MPE_CHECK (&t, axle.y > 0.99f);
+        MPE_CHECK (&t, cad_undo_multi (&d) == cad_ok);
+        MPE_CHECK (&t, d.parts [1].position.x == 2.0f &&
+                       d.parts [1].position.y == 0.0f &&
+                       d.parts [1].orientation.w == 1.0f);
+        /* rot_snap rounds the rotation request for the pivot verb too. */
+        MPE_CHECK (&t, cad_set_rot_snap (&d, 90.0f) == cad_ok);
+        MPE_CHECK (&t, cad_rotate_about (&d, 1, 2, 47.0f,
+                                         (vector3) {1,0,0}) == cad_ok);
+        MPE_CHECK (&t, fabsf (d.parts [1].position.y - 1.0f) < 1e-4f);
+    }
+
+    /* 4. Analysis: bounds, signed mass, signed volume, face gap. */
+    {
+        cad_design d;
+        cad_design_init (&d);
+        MPE_CHECK (&t, cad_add_sphere (&d, 1.0f, (vector3) {0,0,0}) == cad_ok);
+        MPE_CHECK (&t, cad_add_cube (&d, (vector3) {1,1,1},
+                                     (vector3) {3,0,0}) == cad_ok);
+        MPE_CHECK (&t, cad_add_void_sphere (&d, 0.5f, (vector3) {0,0,0}) == cad_ok);
+        vector3 lo, hi;
+        MPE_CHECK (&t, cad_measure_bounds (&d, &lo, &hi) == cad_ok);
+        MPE_CHECK (&t, fabsf (lo.x + 1.0f) < 1e-6f && fabsf (lo.y + 1.0f) < 1e-6f &&
+                       fabsf (lo.z + 1.0f) < 1e-6f);
+        MPE_CHECK (&t, fabsf (hi.x - 4.0f) < 1e-6f && fabsf (hi.y - 1.0f) < 1e-6f &&
+                       fabsf (hi.z - 1.0f) < 1e-6f);
+        double m = 0.0, oracle_m = 0.0;
+        MPE_CHECK (&t, cad_measure_mass (&d, &m) == cad_ok);
+        for (int i = 0; i < d.count; i++) {
+            double one = 0.0;
+            MPE_CHECK (&t, mig_part_mass (&d.parts [i], &one) == mig_compose_ok);
+            oracle_m += one;
+        }
+        MPE_CHECK (&t, fabs (m - oracle_m) < 1e-9);
+        double vol = 0.0;
+        const double sphere_v = (4.0 / 3.0) * 3.14159265358979323846;
+        const double cube_v = 8.0;
+        const double void_v = (4.0 / 3.0) * 3.14159265358979323846 * 0.125;
+        MPE_CHECK (&t, cad_measure_volume (&d, &vol) == cad_ok);
+        MPE_CHECK (&t, fabs (vol - (sphere_v + cube_v - void_v)) < 1e-9);
+        float gap = -999.0f;
+        MPE_CHECK (&t, cad_measure_gap (&d, 0, 1, 0, &gap) == cad_ok);
+        MPE_CHECK (&t, fabsf (gap - 1.0f) < 1e-6f); /* 2 - (+1) */
+        MPE_CHECK (&t, cad_measure_gap (&d, 0, 0, 0, &gap) == cad_ok);
+        MPE_CHECK (&t, gap < -1.99f); /* self-overlap = -diameter */
+        MPE_CHECK (&t, cad_measure_gap (&d, 0, 9, 0, &gap) == cad_bad_index);
+        MPE_CHECK (&t, cad_measure_gap (&d, 0, 1, 3, &gap) == cad_bad_arg);
+        cad_design empty;
+        cad_design_init (&empty);
+        MPE_CHECK (&t, cad_measure_bounds (&empty, &lo, &hi) == cad_ok);
+        MPE_CHECK (&t, lo.x == 0.0f && hi.x == 0.0f);
+        MPE_CHECK (&t, cad_measure_mass (&empty, &m) == cad_ok && m == 0.0);
+        MPE_CHECK (&t, cad_measure_volume (&empty, &vol) == cad_ok && vol == 0.0);
+    }
+
+    /* 5. Editor-only state is snapshot-tracked but NEVER persisted:
+     *    save/load resets flags and modes to their documented defaults. */
+    {
+        cad_design d, loaded;
+        cad_design_init (&d);
+        MPE_CHECK (&t, cad_set_name (&d, "phase1_flags") == cad_ok);
+        MPE_CHECK (&t, cad_add_sphere (&d, 0.5f, (vector3) {0,0,0}) == cad_ok);
+        MPE_CHECK (&t, cad_set_visible (&d, 0, 0) == cad_ok);
+        MPE_CHECK (&t, cad_set_locked (&d, 0, 1) == cad_ok);
+        MPE_CHECK (&t, cad_select_add (&d, 0) == cad_ok);
+        MPE_CHECK (&t, cad_set_ortho (&d, 1) == cad_ok);
+        MPE_CHECK (&t, cad_set_view_preset (&d, CAD_VIEW_TOP) == cad_ok);
+        MPE_CHECK (&t, cad_set_view_preset (&d, CAD_VIEW_COUNT) == cad_bad_arg);
+        int mode = -1;
+        MPE_CHECK (&t, cad_get_ortho (&d, &mode) == cad_ok && mode == 1);
+        MPE_CHECK (&t, cad_get_view_preset (&d, &mode) == cad_ok &&
+                       mode == CAD_VIEW_TOP);
+        MPE_CHECK (&t, cad_undo_multi (&d) == cad_ok);
+        MPE_CHECK (&t, cad_get_view_preset (&d, &mode) == cad_ok &&
+                       mode == CAD_VIEW_ISO);
+        MPE_CHECK (&t, cad_set_view_preset (&d, CAD_VIEW_TOP) == cad_ok);
+        snprintf (path, sizeof (path), "%s/mpe_cad_phase1_flags.spec", base);
+        MPE_CHECK (&t, cad_save (&d, path) == cad_ok);
+        FILE *f = fopen (path, "rb");
+        MPE_CHECK (&t, f != NULL);
+        if (f) {
+            char text [1024];
+            size_t n = fread (text, 1, sizeof (text) - 1, f);
+            text [n] = '\0';
+            fclose (f);
+            MPE_CHECK (&t, strstr (text, "visible") == NULL);
+            MPE_CHECK (&t, strstr (text, "lock") == NULL);
+            MPE_CHECK (&t, strstr (text, "selection") == NULL);
+            MPE_CHECK (&t, strstr (text, "view") == NULL);
+        }
+        cad_design_init (&loaded);
+        MPE_CHECK (&t, cad_load (&loaded, path, 16, NULL) == cad_ok);
+        MPE_CHECK (&t, cad_get_visible (&loaded, 0, &mode) == cad_ok && mode == 1);
+        MPE_CHECK (&t, cad_get_locked (&loaded, 0, &mode) == cad_ok && mode == 0);
+        MPE_CHECK (&t, cad_get_ortho (&loaded, &mode) == cad_ok && mode == 0);
+        MPE_CHECK (&t, cad_get_view_preset (&loaded, &mode) == cad_ok &&
+                       mode == CAD_VIEW_ISO);
+        MPE_CHECK (&t, cad_selection_count (&loaded) == 0);
+    }
+
+    /* 6. Multi-delete shifts all parallel arrays; clipboard carries the
+     *    editor flags faithfully. */
+    {
+        cad_design d;
+        cad_design_init (&d);
+        for (int i = 0; i < 3; i++) {
+            MPE_CHECK (&t, cad_add_sphere (&d, 0.5f,
+                (vector3) {(float) i,0,0}) == cad_ok);
+        }
+        /* Flags live on the SURVIVING part so the delete must not lose
+         * them, and the pasted copy must carry them faithfully. */
+        MPE_CHECK (&t, cad_set_visible (&d, 0, 0) == cad_ok);
+        MPE_CHECK (&t, cad_set_locked (&d, 0, 1) == cad_ok);
+        MPE_CHECK (&t, cad_select_add (&d, 1) == cad_ok);
+        MPE_CHECK (&t, cad_select_add (&d, 2) == cad_ok);
+        MPE_CHECK (&t, cad_delete (&d, 0) == cad_ok); /* mask wins over 0 */
+        MPE_CHECK (&t, d.count == 1);
+        int v = -1;
+        MPE_CHECK (&t, cad_get_visible (&d, 0, &v) == cad_ok && v == 0);
+        MPE_CHECK (&t, cad_get_locked (&d, 0, &v) == cad_ok && v == 1);
+        MPE_CHECK (&t, cad_selection_count (&d) == 0);
+
+        MPE_CHECK (&t, cad_select_add (&d, 0) == cad_ok);
+        MPE_CHECK (&t, cad_copy (&d) == cad_ok);
+        MPE_CHECK (&t, cad_paste (&d, (vector3) {1,0,0}) == cad_ok);
+        MPE_CHECK (&t, d.count == 2);
+        MPE_CHECK (&t, cad_get_visible (&d, 1, &v) == cad_ok && v == 0);
+        MPE_CHECK (&t, cad_get_locked (&d, 1, &v) == cad_ok && v == 1);
+        MPE_CHECK (&t, cad_select_clear (&d) == cad_ok);
+        MPE_CHECK (&t, cad_set_locked (&d, 1, 0) == cad_ok);
+        MPE_CHECK (&t, cad_move (&d, 1, (vector3) {1,0,0}) == cad_ok);
+        MPE_CHECK (&t, d.parts [1].position.x == 2.0f);
+    }
+
+    mpe_test_end (&t);
+    return t.failures;
+}
+
+
+/* ---- Phase 3: the dedicated authoring/analysis tools behind the GTK
+ * right-pane tool group. Every numeric oracle is an independent closed
+ * form; the tools' one job is to carry caller numbers to the gated model
+ * verbs and publish deterministic text without a second design. -------- */
+int mpe_t_cad_phase3 (void)
+{
+    mpe_test_t t;
+    mpe_test_begin (&t, "cad_phase3");
+    const char *tmpd = getenv ("TMPDIR");
+    const char *base = tmpd && tmpd [0] ? tmpd : "../../temp";
+    char path [512];
+    char status [256];
+    char report [512];
+    char report2 [512];
+    char frag [160];
+
+    /* 1. Box subtraction: the 6 closed-form slabs remove exactly the
+     *    authored cube volume, in one undo slot, and undo restores the
+     *    pre-tool core byte-for-byte. */
+    {
+        cad_design d;
+        cad_design_init (&d);
+        MPE_CHECK (&t, cad_set_name (&d, "phase3_box") == cad_ok);
+        MPE_CHECK (&t, cad_add_cube (&d, (vector3) {1,1,1},
+                                     (vector3) {0,0,0}) == cad_ok);
+        MPE_CHECK (&t, cad_add_cube (&d, (vector3) {0.5f,0.5f,0.5f},
+                                     (vector3) {3,0,0}) == cad_ok);
+        cad_design_state before;
+        memcpy (&before, &d, sizeof (before));
+        const int top = d.undo_top;
+        const vector3 center = {0,0,0};
+        const vector3 half = {0.25f,0.25f,0.25f};
+        MPE_CHECK (&t, cad_menu_tool_subtract_box (
+            &d, 0, center, half, status, sizeof (status)) == cad_ok);
+        MPE_CHECK (&t, d.count == 7);
+        MPE_CHECK (&t, strstr (status, "subtract box") != NULL);
+        MPE_CHECK (&t, strstr (status, "rc=0") != NULL);
+        double volume = 0.0;
+        MPE_CHECK (&t, cad_measure_volume (&d, &volume) == cad_ok);
+        MPE_CHECK_NEAR (&t, volume,
+                        9.0 - 8.0 * 0.25 * 0.25 * 0.25,
+                        1e-5, "box tool removed volume");
+        MPE_CHECK (&t, d.undo_top == top + 1);
+        MPE_CHECK (&t, cad_undo_multi (&d) == cad_ok);
+        MPE_CHECK (&t, memcmp (&before, &d, sizeof (before)) == 0);
+        MPE_CHECK (&t, cad_redo_multi (&d) == cad_ok);
+        MPE_CHECK (&t, d.count == 7);
+    }
+
+    /* 2. Every refusal leaves the WHOLE design (including undo history)
+     *    untouched: type, containment, non-positive dims, lock and cap. */
+    {
+        cad_design d;
+        cad_design_init (&d);
+        MPE_CHECK (&t, cad_set_name (&d, "phase3_refuse") == cad_ok);
+        MPE_CHECK (&t, cad_add_cube (&d, (vector3) {1,1,1},
+                                     (vector3) {0,0,0}) == cad_ok);
+        MPE_CHECK (&t, cad_add_sphere (&d, 0.5f,
+                                       (vector3) {5,0,0}) == cad_ok);
+        const vector3 center = {0,0,0};
+        const vector3 half = {0.25f,0.25f,0.25f};
+        cad_design before = d;
+        MPE_CHECK (&t, cad_menu_tool_subtract_box (
+            &d, 1, center, half, status, sizeof (status)) == cad_bad_type);
+        MPE_CHECK (&t, memcmp (&before, &d, sizeof (d)) == 0);
+        MPE_CHECK (&t, cad_menu_tool_subtract_box (
+            &d, 9, center, half, status, sizeof (status)) == cad_bad_index);
+        MPE_CHECK (&t, memcmp (&before, &d, sizeof (d)) == 0);
+        MPE_CHECK (&t, cad_menu_tool_subtract_box (
+            &d, 0, (vector3) {2,0,0}, half,
+            status, sizeof (status)) == cad_bad_dims);
+        MPE_CHECK (&t, memcmp (&before, &d, sizeof (d)) == 0);
+        MPE_CHECK (&t, cad_menu_tool_subtract_box (
+            &d, 0, center, (vector3) {0,0.25f,0.25f},
+            status, sizeof (status)) == cad_bad_dims);
+        MPE_CHECK (&t, memcmp (&before, &d, sizeof (d)) == 0);
+        MPE_CHECK (&t, cad_menu_tool_subtract_box (
+            NULL, 0, center, half, status, sizeof (status)) == cad_null);
+
+        MPE_CHECK (&t, cad_set_locked (&d, 0, 1) == cad_ok);
+        before = d;
+        MPE_CHECK (&t, cad_menu_tool_subtract_box (
+            &d, 0, center, half, status, sizeof (status)) == cad_locked);
+        MPE_CHECK (&t, memcmp (&before, &d, sizeof (d)) == 0);
+        MPE_CHECK (&t, strstr (status, "rc=24") != NULL);
+        MPE_CHECK (&t, cad_set_locked (&d, 0, 0) == cad_ok);
+        d.max_parts = d.count + 4; /* six slabs need +5 slots */
+        before = d;
+        MPE_CHECK (&t, cad_menu_tool_subtract_box (
+            &d, 0, center, half, status, sizeof (status)) == cad_full);
+        MPE_CHECK (&t, memcmp (&before, &d, sizeof (d)) == 0);
+    }
+
+    /* 3. Sphere subtraction uses the INSCRIBED cube envelope: the removed
+     *    volume is always inside the requested sphere, never larger. */
+    {
+        cad_design d;
+        cad_design_init (&d);
+        MPE_CHECK (&t, cad_set_name (&d, "phase3_sphere") == cad_ok);
+        MPE_CHECK (&t, cad_add_cube (&d, (vector3) {1,1,1},
+                                     (vector3) {0,0,0}) == cad_ok);
+        cad_design_state before;
+        memcpy (&before, &d, sizeof (before));
+        MPE_CHECK (&t, cad_menu_tool_subtract_sphere (
+            &d, 0, (vector3) {0,0,0}, 0.5f,
+            status, sizeof (status)) == cad_ok);
+        MPE_CHECK (&t, d.count == 6);
+        MPE_CHECK (&t, strstr (status, "subtract sphere") != NULL);
+        const float h = 0.5f * 0.5773502691896258f;
+        const double removed = 8.0 * (double) h * (double) h * (double) h;
+        const double sphere_v = 4.0 / 3.0 * MATH_PI * 0.125;
+        double volume = 0.0;
+        MPE_CHECK (&t, cad_measure_volume (&d, &volume) == cad_ok);
+        MPE_CHECK_NEAR (&t, volume, 8.0 - removed, 1e-5,
+                        "sphere tool inscribed cube");
+        MPE_CHECK (&t, removed < sphere_v);
+        MPE_CHECK (&t, cad_undo_multi (&d) == cad_ok);
+        MPE_CHECK (&t, memcmp (&before, &d, sizeof (before)) == 0);
+        MPE_CHECK (&t, cad_menu_tool_subtract_sphere (
+            &d, 0, (vector3) {0,0,0}, 0.0f,
+            status, sizeof (status)) == cad_bad_dims);
+        MPE_CHECK (&t, memcmp (&before, &d, sizeof (before)) == 0);
+        MPE_CHECK (&t, cad_menu_tool_subtract_sphere (
+            &d, 0, (vector3) {0.9f,0,0}, 0.5f,
+            status, sizeof (status)) == cad_bad_dims);
+        MPE_CHECK (&t, memcmp (&before, &d, sizeof (before)) == 0);
+    }
+
+    /* 4. A subtraction is authored geometry, not a new file field: the
+     *    six slabs survive save/load through the frozen grammar. */
+    {
+        cad_design d, loaded;
+        cad_design_init (&d);
+        MPE_CHECK (&t, cad_set_name (&d, "phase3_roundtrip") == cad_ok);
+        MPE_CHECK (&t, cad_add_cube (&d, (vector3) {1,1,1},
+                                     (vector3) {0,0,0}) == cad_ok);
+        MPE_CHECK (&t, cad_menu_tool_subtract_box (
+            &d, 0, (vector3) {0,0,0}, (vector3) {0.25f,0.25f,0.25f},
+            status, sizeof (status)) == cad_ok);
+        snprintf (path, sizeof (path), "%s/mpe_cad_phase3_subtract.spec", base);
+        MPE_CHECK (&t, cad_save (&d, path) == cad_ok);
+        cad_design_init (&loaded);
+        MPE_CHECK (&t, cad_load (&loaded, path, 16, NULL) == cad_ok);
+        MPE_CHECK (&t, loaded.count == d.count);
+        double a = 0.0, b = 0.0;
+        MPE_CHECK (&t, cad_measure_volume (&d, &a) == cad_ok);
+        MPE_CHECK (&t, cad_measure_volume (&loaded, &b) == cad_ok);
+        MPE_CHECK (&t, fabs (a - b) < 1e-9);
+        FILE *f = fopen (path, "rb");
+        MPE_CHECK (&t, f != NULL);
+        if (f) {
+            char text [2048];
+            const size_t n = fread (text, 1, sizeof (text) - 1, f);
+            text [n] = '\0';
+            fclose (f);
+            MPE_CHECK (&t, strstr (text, "subtract") == NULL);
+            MPE_CHECK (&t, strstr (text, "analysis") == NULL);
+        }
+    }
+
+    /* 5. The derived readout is a pure view: deterministic text, closed-
+     *    form numbers, zero design/undo mutation, and honest n/a rows. */
+    {
+        cad_design d;
+        cad_design_init (&d);
+        MPE_CHECK (&t, cad_set_name (&d, "phase3_report") == cad_ok);
+        MPE_CHECK (&t, cad_add_cube (&d, (vector3) {1,1,1},
+                                     (vector3) {0,0,0}) == cad_ok);
+        MPE_CHECK (&t, cad_add_cube (&d, (vector3) {0.5f,0.5f,0.5f},
+                                     (vector3) {3,0,0}) == cad_ok);
+        cad_design_state core;
+        memcpy (&core, &d, sizeof (core));
+        const int top = d.undo_top;
+        memset (report, 'x', sizeof (report));
+        memset (report2, 'y', sizeof (report2));
+        MPE_CHECK (&t, cad_menu_analysis_report (
+            &d, report, sizeof (report)) == cad_ok);
+        MPE_CHECK (&t, cad_menu_analysis_report (
+            &d, report2, sizeof (report2)) == cad_ok);
+        MPE_CHECK (&t, strcmp (report, report2) == 0);
+        MPE_CHECK (&t, memcmp (&core, &d, sizeof (core)) == 0);
+        MPE_CHECK (&t, d.undo_top == top);
+        MPE_CHECK (&t, strstr (report, "parts 2") != NULL);
+        snprintf (frag, sizeof (frag), "center (%.6g,%.6g,%.6g)",
+                  1.25, 0.0, 0.0);
+        MPE_CHECK (&t, strstr (report, frag) != NULL);
+        snprintf (frag, sizeof (frag), "extents (%.6g,%.6g,%.6g)",
+                  4.5, 2.0, 2.0);
+        MPE_CHECK (&t, strstr (report, frag) != NULL);
+        snprintf (frag, sizeof (frag), "mass %.6g kg", 9000.0);
+        MPE_CHECK (&t, strstr (report, frag) != NULL);
+        snprintf (frag, sizeof (frag), "signed volume %.6g m^3", 9.0);
+        MPE_CHECK (&t, strstr (report, frag) != NULL);
+        snprintf (frag, sizeof (frag), "X gap(0,1) %.6g m", 1.5);
+        MPE_CHECK (&t, strstr (report, frag) != NULL);
+        snprintf (frag, sizeof (frag), "distance(0,1) %.6g m", 3.0);
+        MPE_CHECK (&t, strstr (report, frag) != NULL);
+        char small [8] = "dirty";
+        MPE_CHECK (&t, cad_menu_analysis_report (
+            &d, small, sizeof (small)) == cad_bad_arg);
+        MPE_CHECK (&t, small [0] == '\0');
+        MPE_CHECK (&t, cad_menu_analysis_report (
+            NULL, report, sizeof (report)) == cad_null);
+
+        cad_design empty;
+        cad_design_init (&empty);
+        MPE_CHECK (&t, cad_menu_analysis_report (
+            &empty, report, sizeof (report)) == cad_ok);
+        MPE_CHECK (&t, strstr (report, "parts 0") != NULL);
+        MPE_CHECK (&t, strstr (report, "center (0,0,0)") != NULL);
+        MPE_CHECK (&t, strstr (report, "mass 0 kg") != NULL);
+        MPE_CHECK (&t, strstr (report, "gap n/a") != NULL);
+        MPE_CHECK (&t, strstr (report, "distance n/a") != NULL);
+    }
+
+    mpe_test_end (&t);
+    return t.failures;
+}
+
+
+/* ---- Phase 2: the headless truth behind the CAD window's navigation
+ * and panel controls. The GTK widgets only call these actions; every
+ * oracle here is an independent closed form. -------------------------- */
+int mpe_t_cad_phase2 (void)
+{
+    mpe_test_t t;
+    mpe_test_begin (&t, "cad_phase2");
+    char status [256];
+
+    /* Standard views: the angle pairs are the contract the window uses
+     * to set its camera, and an unknown preset falls back to ISO. */
+    {
+        float yaw = -1.0f, pitch = -1.0f;
+        cad_view_preset_angles (CAD_VIEW_FRONT, &yaw, &pitch);
+        MPE_CHECK (&t, yaw == 0.0f && pitch == 0.0f);
+        cad_view_preset_angles (CAD_VIEW_RIGHT, &yaw, &pitch);
+        MPE_CHECK (&t, yaw == 90.0f && pitch == 0.0f);
+        cad_view_preset_angles (CAD_VIEW_TOP, &yaw, &pitch);
+        MPE_CHECK (&t, yaw == 0.0f && pitch == 85.0f);
+        cad_view_preset_angles (99, &yaw, &pitch);
+        MPE_CHECK (&t, yaw == 30.0f && pitch == 25.0f);
+
+        cad_view_camera cam;
+        memset (&cam, 0, sizeof (cam));
+        cam.distance = 9.0f; cam.fov_y_deg = 50.0f; cam.aspect = 1.5f;
+        cam = cad_view_with_preset (cam, CAD_VIEW_LEFT);
+        MPE_CHECK (&t, cam.yaw_deg == -90.0f && cam.distance == 9.0f);
+        MPE_CHECK_NEAR (&t, cad_view_forward (&cam).x, 1.0, 1e-5, "left looks +X");
+        cam = cad_view_orbit (cam, 10.0f, 200.0f);
+        MPE_CHECK (&t, cam.yaw_deg == -80.0f && cam.pitch_deg == 85.0f);
+        cam = cad_view_orbit (cam, 0.0f, -1000.0f);
+        MPE_CHECK (&t, cam.pitch_deg == -85.0f);
+    }
+
+    /* Fit frames the designed bounding box: center is the AABB midpoint
+     * and the distance is the radius over the smaller half-FOV tangent
+     * (x1.25 margin here). Pan then moves the target opposite the drag
+     * while leaving distance/angles alone. */
+    {
+        cad_view_camera cam;
+        memset (&cam, 0, sizeof (cam));
+        cam.yaw_deg = 30.0f; cam.pitch_deg = 25.0f;
+        cam.distance = 9.0f; cam.fov_y_deg = 50.0f; cam.aspect = 1.5f;
+        const vector3 lo = {-2.0f, 0.0f, -1.0f};
+        const vector3 hi = {2.0f, 2.0f, 1.0f};
+        cam = cad_view_fit_bounds (cam, lo, hi, 1.25f);
+        MPE_CHECK (&t, cam.target.x == 0.0f && cam.target.y == 1.0f &&
+                       cam.target.z == 0.0f);
+        const float radius = 0.5f * sqrtf (4.0f * 4.0f + 2.0f * 2.0f +
+                                           2.0f * 2.0f);
+        const float tan_v = tanf (50.0f * (float) MATH_PI / 360.0f);
+        const float expected = radius / tan_v * 1.25f;
+        MPE_CHECK_NEAR (&t, cam.distance, expected, 1e-4, "fit distance");
+
+        const vector3 before = cam.target;
+        cam = cad_view_pan_ndc (cam, 0.5f, 0.25f);
+        MPE_CHECK (&t, cam.distance == expected);
+        MPE_CHECK (&t, vector3_length (vector3_subtraction (
+            cam.target, before)) > 0.01f);
+        const cad_view_camera bad = cad_view_fit_bounds (
+            cam, (vector3) {1,0,0}, (vector3) {-1,0,0}, 1.0f);
+        MPE_CHECK (&t, bad.target.x == cam.target.x &&
+                       bad.distance == cam.distance);
+    }
+
+    /* Menu actions that back the selection/flags panel. Filters replace
+     * the explicit mask without consuming an undo slot; toggling a flag
+     * edits exactly one slot and undo restores it. */
+    {
+        cad_design d;
+        cad_design_init (&d);
+        MPE_CHECK (&t, cad_set_name (&d, "phase2_ui") == cad_ok);
+        MPE_CHECK (&t, cad_add_sphere (&d, 0.5f, (vector3) {0,0,0}) == cad_ok);
+        MPE_CHECK (&t, cad_add_cube (&d, (vector3) {0.5f,0.5f,0.5f},
+                                     (vector3) {2,0,0}) == cad_ok);
+        MPE_CHECK (&t, cad_add_void_cube (&d, (vector3) {0.25f,0.25f,0.25f},
+                                          (vector3) {4,0,0}) == cad_ok);
+        int top = d.undo_top;
+        int gid = -1;
+        MPE_CHECK (&t, cad_menu_action_for_key (CAD_MENU_PAGE_SELECTION, 'a') ==
+                       CAD_MENU_SEL_ALL);
+        MPE_CHECK (&t, cad_menu_apply (&d, CAD_MENU_SEL_ALL,
+                                       status, sizeof (status)) == cad_ok);
+        MPE_CHECK (&t, cad_selection_count (&d) == 3 && d.undo_top == top);
+        MPE_CHECK (&t, cad_menu_apply (&d, CAD_MENU_SEL_FILTER_MATERIAL,
+                                       status, sizeof (status)) == cad_ok);
+        MPE_CHECK (&t, cad_selection_count (&d) == 2);
+        MPE_CHECK (&t, cad_menu_apply (&d, CAD_MENU_SEL_FILTER_VOID,
+                                       status, sizeof (status)) == cad_ok);
+        MPE_CHECK (&t, cad_selection_count (&d) == 1 &&
+                       cad_selection_first (&d) == 2);
+        MPE_CHECK (&t, cad_menu_apply (&d, CAD_MENU_SEL_FILTER_VISIBLE,
+                                       status, sizeof (status)) == cad_ok);
+        MPE_CHECK (&t, cad_selection_count (&d) == 3);
+        /* The group filter is reachable from the selection page too (B),
+         * and selects the active part's group without an undo slot. */
+        MPE_CHECK (&t, cad_menu_action_for_key (CAD_MENU_PAGE_SELECTION, 'b') ==
+                       CAD_MENU_SEL_FILTER_GROUP);
+        MPE_CHECK (&t, cad_select (&d, 0) == cad_ok);
+        MPE_CHECK (&t, cad_group_create (&d, &gid) == cad_ok && gid > 0);
+        MPE_CHECK (&t, cad_group_join (&d, 1, gid) == cad_ok);
+        top = d.undo_top;
+        MPE_CHECK (&t, cad_menu_apply (&d, CAD_MENU_SEL_FILTER_GROUP,
+                                       status, sizeof (status)) == cad_ok);
+        MPE_CHECK (&t, cad_selection_count (&d) == 2 && d.undo_top == top);
+        MPE_CHECK (&t, cad_select (&d, 0) == cad_ok);
+        MPE_CHECK (&t, cad_menu_apply (&d, CAD_MENU_TOGGLE_VISIBLE,
+                                       status, sizeof (status)) == cad_ok);
+        int v = -1;
+        MPE_CHECK (&t, cad_get_visible (&d, 0, &v) == cad_ok && v == 0);
+        MPE_CHECK (&t, cad_menu_apply (&d, CAD_MENU_TOGGLE_LOCKED,
+                                       status, sizeof (status)) == cad_ok);
+        MPE_CHECK (&t, cad_get_locked (&d, 0, &v) == cad_ok && v == 1);
+        MPE_CHECK (&t, cad_move (&d, 0, (vector3) {1,0,0}) == cad_locked);
+        MPE_CHECK (&t, cad_undo_multi (&d) == cad_ok);
+        MPE_CHECK (&t, cad_get_locked (&d, 0, &v) == cad_ok && v == 0);
+        MPE_CHECK (&t, cad_menu_apply (&d, CAD_MENU_SEL_FILTER_UNLOCKED,
+                                       status, sizeof (status)) == cad_ok);
+        MPE_CHECK (&t, cad_selection_count (&d) == 3);
+    }
+
+    /* Transform + analysis buttons go through the same headless truth:
+     * one undo step per edit, signed mass/volume, oriented bounds and
+     * face gap. View/ortho actions only touch editor state. */
+    {
+        cad_design d;
+        cad_design_init (&d);
+        MPE_CHECK (&t, cad_set_name (&d, "phase2_actions") == cad_ok);
+        MPE_CHECK (&t, cad_add_cube (&d, (vector3) {1,1,1},
+                                     (vector3) {0,0,0}) == cad_ok);
+        MPE_CHECK (&t, cad_add_cube (&d, (vector3) {0.5f,0.5f,0.5f},
+                                     (vector3) {3,0,0}) == cad_ok);
+        int top = d.undo_top;
+        MPE_CHECK (&t, cad_select (&d, 0) == cad_ok);
+        MPE_CHECK (&t, cad_menu_apply (&d, CAD_MENU_SCALE_UP,
+                                       status, sizeof (status)) == cad_ok);
+        MPE_CHECK (&t, d.parts [0].half_extensions.x == 2.0f &&
+                       d.parts [1].half_extensions.x == 0.5f);
+        MPE_CHECK (&t, d.undo_top == top + 1);
+        MPE_CHECK (&t, cad_menu_apply (&d, CAD_MENU_SCALE_DOWN,
+                                       status, sizeof (status)) == cad_ok);
+        MPE_CHECK (&t, d.parts [0].half_extensions.x == 1.0f);
+        MPE_CHECK (&t, cad_menu_apply (&d, CAD_MENU_ROTATE_Z,
+                                       status, sizeof (status)) == cad_ok);
+        MPE_CHECK (&t, d.parts [0].orientation.w < 0.71f);
+        MPE_CHECK (&t, cad_menu_apply (&d, CAD_MENU_MEASURE_BOUNDS,
+                                       status, sizeof (status)) == cad_ok);
+        MPE_CHECK (&t, strstr (status, "bounds") != NULL);
+        MPE_CHECK (&t, cad_menu_apply (&d, CAD_MENU_MEASURE_MASS,
+                                       status, sizeof (status)) == cad_ok);
+        MPE_CHECK (&t, strstr (status, "mass") != NULL);
+        MPE_CHECK (&t, cad_menu_apply (&d, CAD_MENU_MEASURE_VOLUME,
+                                       status, sizeof (status)) == cad_ok);
+        MPE_CHECK (&t, strstr (status, "volume") != NULL);
+        MPE_CHECK (&t, cad_menu_apply (&d, CAD_MENU_MEASURE_GAP,
+                                       status, sizeof (status)) == cad_ok);
+        MPE_CHECK (&t, strstr (status, "gap") != NULL);
+        MPE_CHECK (&t, cad_menu_apply (&d, CAD_MENU_VIEW_TOP,
+                                       status, sizeof (status)) == cad_ok);
+        int mode = -1;
+        MPE_CHECK (&t, cad_get_view_preset (&d, &mode) == cad_ok &&
+                       mode == CAD_VIEW_TOP);
+        MPE_CHECK (&t, cad_menu_apply (&d, CAD_MENU_ORTHO_TOGGLE,
+                                       status, sizeof (status)) == cad_ok);
+        MPE_CHECK (&t, cad_get_ortho (&d, &mode) == cad_ok && mode == 1);
+        MPE_CHECK (&t, cad_menu_apply (&d, CAD_MENU_ORTHO_TOGGLE,
+                                       status, sizeof (status)) == cad_ok);
+        MPE_CHECK (&t, cad_get_ortho (&d, &mode) == cad_ok && mode == 0);
+        char page [256];
+        cad_menu_describe (CAD_MENU_PAGE_GROUP, page, sizeof (page));
+        MPE_CHECK (&t, strstr (page, "bounds") != NULL &&
+                       strstr (page, "ortho") != NULL);
+    }
+
+    mpe_test_end (&t);
+    return t.failures;
 }

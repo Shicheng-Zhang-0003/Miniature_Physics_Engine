@@ -77,9 +77,22 @@ exact IEEE `+ - * / sqrt` + fixed-coefficient polynomials (`det_math.h`) +
   Gauss-Seidel solve stays serial within each island. Concurrent world steps
   share a process-wide pool whose dispatch phases are serialized. Determinism
   twins have been verified at 1/4/8 threads.
-- Hash `physics_world_hash_state()` covers pos/vel/orient/ids ONLY (spin,
-  mass, sleep, joints omitted; translation lockstep only). CRC32 table
-  `pthread_once`.
+- Audit baseline (2026-11-29): 32 `audit_*` gates pin the per-tick config
+  snapshot, shared swept broadphase expansion, revolute motor budget, CCD
+  parity/remainder gravity/rotation guard, metre-valued depenetration clamp,
+  floor gate, wall atomicity, cache telemetry, zero-contact split, spring
+  validation, rotor/damping, manifold/islands, effective-dt warning, opt-in
+  warm-start compression/angular split/true substeps/revolute CFM+seed,
+  hull-cylinder SAT, n-gonal rings, terminal parity, exact-cylinder SDF,
+  v203 hull persistence, opt-in rolling relative-motion resistance, hash-state
+  angular velocity, det_reduce_pi4 fallback, anisotropy cache stamp/fields,
+  pool grain planning, buckling-guard retirement, and observer-alpha scaling.
+  Canonical suite: 117 total (115 blocking + 2 diag-informational); quick
+  profile: 131/131 checks green; full profile: 407 checks / 405 passed /
+  2 xfailed / 30 informational / 0 blocking failures.
+- Hash `physics_world_hash_state()` covers ids/type, position, linear AND
+  angular velocity, and orientation (mass, sleep, joints, forces omitted;
+  translation/spin lockstep only). CRC32 table `pthread_once`.
 
 ## What does NOT hold (unsupported, gated or documented)
 

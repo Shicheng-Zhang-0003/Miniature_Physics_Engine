@@ -3,7 +3,11 @@
 > The honest, complete list of what MPE does **not** do, what is unsupported,
 > and what is a documented frontier. Every item here is measured, not
 > assumed. Nothing in this list is a hidden bug; all are known, tracked, and
-> labeled.
+> labeled. Current verification baseline (2026-12-07): canonical C suite 120
+> total (118 blocking + 2 diag-informational), quick profile 134/134 checks
+> green, full profile 413 checks / 411 passed / 2 xfailed / 30 informational /
+> 0 blocking; `audit_*`, MIG, CAD, scene, sanitizer, MFS, TUI, and engine
+> gates cover repaired defects and opt-in policies.
 
 ---
 
@@ -53,7 +57,9 @@ Damped warm-start (`solver.warm_start_damping`, default 0.0) is experimental:
 faster convergence at low iteration counts, unstable under extreme
 gravity/friction/restitution. F11 pins it to 0 for that reason. Full restore
 (1.0) is a measured regression (f10 drops from 27/27 asleep to 4/27; f11
-overlap 0.2791 m vs 0.05 m bound).
+overlap 0.2791 m vs 0.05 m bound). The opt-in compression-only policy
+(`audit_warm_start_compression_policy`) seeds only a damped normal compression
+impulse; it is default off and never restores the full normal/tangent carry.
 
 **Consequence:** the engine needs **96–128 iterations for a 10-cube stack —
 12–30× the published practitioner budget** (Catto, Solver2D 2024: "typically
@@ -73,12 +79,14 @@ translation stays. The genuine remedy for deep overlap is solver iteration
 count (0.31 m at 64 → 0.0024 m at 96 → exactly 0 at 128 for the same scene).
 
 ### CCD — rotation-only tunneling
-Translation-only for volume-object pairs. Floor plane CCD includes the lowest
-point's rotational velocity (`v_center + w × r_lowest`), so tumbling boxes'
-dipping corners clamp. But **rotation-only tunneling between arbitrary
-volumes is unsolved** — fast blades / propellers need substepping or external
-tip-speed bounding. Obstacle rotation beyond the margin (`max|ω|·R`, capped
-2 m/s) is unsupported.
+Translation-only for volume-object pairs by default. Floor plane CCD includes
+the lowest point's rotational velocity (`v_center + w × r_lowest`), so tumbling
+boxes' dipping corners clamp. Arbitrary volume-volume rotation-only tunneling
+is **not solved exactly**: the opt-in `solver.ccd_rotation_guard` adds a
+conservative `|ω|·R·dt` tip-travel clamp, and `timestep.integration_substeps`
+(2..8, opt-in) shrinks each integration slice; both are default off and neither
+claims a true swept-rotational TOI. Obstacle rotation beyond the margin
+(`max|ω|·R`, capped 2 m/s) remains unsupported.
 
 ### Multithreaded solve
 Per-body work, CCD, pair-local collision detection, and solver sweeps across
@@ -119,9 +127,10 @@ parallelism remains future work.
 - **Scene format:** v201 saves bodies (stable IDs, sleep state, damping)
   plus springs + revolute/fixed/distance/prismatic/rope joints and a
   dedicated composite-part-slice section (MIG WP3), with CRC32 integrity
-  footer. Hull bodies are refused outright by scene save (`SVF06` — see the
-  hull-scope bullet below). Files v130/v140/v150/v151/v152/v153 load via the
-  legacy reader.
+  footer. v203 extends that grammar with a hull section (catalog kind +
+  `(s,h)` stamps, analytic flag, pool-slice audit fields, stable ids,
+  kinematics and materials); older readers still reject type-5 bodies.
+  Files v130/v140/v150/v151/v152/v153 load via the legacy reader.
 - **Hull-body scope (WP2.6):** hulls are the five exact-coordinate catalog
   polyhedra only (prism, pyr4, pyr3, icosahedron, ellipsoid) — mesh import
   and arbitrary point clouds do not exist. Collision consumption is gated on
@@ -130,8 +139,8 @@ parallelism remains future work.
   Menu → `5: Hull Settings` → `4: Hull Contacts` screen (the 6 config menu
   has no Composite page — both pages' digit keys are routed);
   `composite.max_parts` is likewise GUI-unreachable (TUI `export` or
-  `engine.cfg` reach it). Scene save refuses hulls (`SVF06`); a hull-aware
-  scene format is future work.
+  `engine.cfg` reach it). Scene save/load now round-trip hulls through v203;
+  mesh import and arbitrary point clouds remain out of scope.
 - **Joint UI/persistence scope:** solver supports spring/revolute/fixed/
   prismatic/distance/rope; menus create springs (+revolutes in TUI scenes);
   v200 persists springs + all five constraint types. In-engine creation UI
@@ -216,17 +225,38 @@ These are sometimes filed as bugs but are intentional:
 
 ## 4. CAD Editor / WP8 Model Slice
 
-- **Model-level first slice:** WP8 added undo/redo, groups, mirror,
-  align/distribute, copy/paste, per-part color/name, and measurement to
-  `v16R1/src/cad/cad_editor.{h,c}`. The GUI CAD window (`ui_input/cad_window.c`)
-  exists, but WP8 model verbs are not fully wired into GUI/TUI controls in
-  this slice.
-- **Persistence gap:** per-part color/name/group are stored on `cad_design`
-  runtime state; frozen MIG spec grammar does not yet persist them. Spec v2
-  covers void records; color/name/group require an explicit format amendment.
-- **Undo stack bound:** multi-level undo/redo is depth-bounded (`CAD_UNDO_DEPTH`).
+- **Model truth + wired menus/UI:** `v16R1/src/cad/cad_editor.{h,c}` owns the
+  design, undo/redo, clipboard and group pool. `cad/cad_menu_logic.{h,c}`
+  is the headless key-binding/action truth; `ui_input/cad_menus.{c,h}` is
+  thin GDK/input glue and edits only `cad_window_design()` — there is no
+  second design or module-static editor state. The Phase 2 GTK workspace is
+  a renderer of that one model: feature tree, property inspector, status
+  line and view toolbar all rebuild from `cad_window_design()` after a verb.
+  Per-part colour/name/position/flags are authored in the property panel;
+  the numeric menus remain the semantic source of truth for their rows.
+- **Persistence:** per-part `colour` is a v1 grammar field; per-part `name`
+  is a dated v2 amendment (2026-11-28, MIG_SPEC.md §9). Group ids, the
+  selection mask, visible/locked flags, ortho mode and view preset are
+  intentionally editor-only and never persisted (MIG_SPEC.md §8). Orbit,
+  pan, fit and grid/axes toggles are camera/viewport state only; they never
+  write a design field.
+- **Undo stack bound:** multi-level undo/redo is depth-bounded
+  (`CAD_UNDO_DEPTH`), with a stack per design; loading/staging another
+  design cannot wipe it. Selection and no-op dial writes take no slot.
   Legacy single-level `cad_undo` snapshot remains for compatibility.
-- **Clipboard scope:** copy/paste clipboard is model-level and scoped by
-  current CAD model behavior; it is not a scene-wide/persistent clipboard.
-- **Verification:** `cad_wp8_model` gate covers the first-slice contracts;
-  deeper group/clipboard/overflow/refusal semantics still need dedicated gates.
+- **Clipboard scope:** the clipboard lives inside each `cad_design`, holds
+  full part identity, remaps group ids on paste, and is not scene-wide or
+  persistent across processes.
+- **Phase 3 tool scope:** box/sphere subtraction is parameterized by the
+  right-pane tool group (target, local void centre, box half-extents, sphere
+  radius) but the verb, status and refusals live in `cad_menu_logic`; the
+  inspector's analysis label is a pure deterministic readout of
+  `cad_window_design()`. Both use only existing persisted tokens. Deferred:
+  arbitrary-parameter transform/property dialogs, selection-scoped measures,
+  a two-click measure tool and section views.
+- **Verification:** `cad_wp8_model`, `cad_hardening`, `cad_phase1`,
+  `cad_phase2` and `cad_phase3` cover undo isolation, `cad_group_join`,
+  paste fidelity/refusal, colour/name save/load, illegal part names,
+  headless menu dispatch, filters/flags/locks, view math, action/status/page
+  contracts, subtract refusals/undo/round-trip and deterministic analysis
+  reports; all gates are green.

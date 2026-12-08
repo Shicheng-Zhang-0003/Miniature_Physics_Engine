@@ -47,18 +47,18 @@
  * an interactive session without turning a mass-sweep benchmark into a
  * million-line log.
  * ========================================================================== */
-_Atomic unsigned long mpe_clamp_mass_events = 0;
-_Atomic unsigned long mpe_clamp_radius_events = 0;
-_Atomic unsigned long mpe_clamp_half_length_events = 0;
+MPE_ATOMIC_TYPE(unsigned long) mpe_clamp_mass_events = 0;
+MPE_ATOMIC_TYPE(unsigned long) mpe_clamp_radius_events = 0;
+MPE_ATOMIC_TYPE(unsigned long) mpe_clamp_half_length_events = 0;
 /* DESPOT-2026-10-13: solver-runtime substitution counter (split-impulse
  * slop/beta/bias caps, step dt>0.1 clamp). Same bounded discipline. */
-_Atomic unsigned long mpe_clamp_solver_events = 0;
+MPE_ATOMIC_TYPE(unsigned long) mpe_clamp_solver_events = 0;
 /* DESPOT-2026-10-31 WP1 1.3: composite-policy substitutions (the P2
  * part-cap clamp counts here from WP2 on, the WP3 load-sum gate after
  * that). WP1 increments NOTHING — the add_composite stub pre-validates
  * and rejects instead of substituting; see rigidbody.h. */
-_Atomic unsigned long mpe_clamp_composite_events = 0;
-static void mpe_note_clamp (const char *kind, _Atomic unsigned long *counter, double requested, double stored) {
+MPE_ATOMIC_TYPE(unsigned long) mpe_clamp_composite_events = 0;
+static void mpe_note_clamp (const char *kind, MPE_ATOMIC_TYPE(unsigned long) *counter, double requested, double stored) {
     unsigned long n = MPE_ATOMIC_FETCH_ADD (counter, 1ul, MPE_ATOMIC_RELAXED) + 1ul;
     /* Bounded: first 8 occurrences, then every 1000th. Enough to be seen
      * in a session, not enough to drown a headless sweep. */
@@ -749,6 +749,27 @@ void rigidbody_update_inertia_cube (rigidbody *rigid_body) {
         rigid_body -> inverse_inertia_system = (math3) {{{0}}};
     }
 } // Force application and Torque Dynamics
+/* Wake gate on the acceleration a force would produce, not on raw newtons.
+ * The old literal 0.000001f N^2 was mass-blind: a meaningful impulse on a
+ * 1e-6 kg body stayed asleep while a negligible one on a 1000 kg body woke.
+ * Threshold is |Δv| > 1e-6 m/s (or |Δω| > 1e-6 rad/s) over an implicit
+ * second, dimensionally consistent for every mass/inertia scale. */
+static bool rb_force_should_wake (const rigidbody *rb, vector3 force, vector3 torque) {
+    if (!rb || rb -> static_state || !rb -> is_sleeping) { return false; }
+    float inv_m = rb -> inverse_mass;
+    float lin_sq = 0.0f;
+    if (isfinite (inv_m) && inv_m > 0.0f) {
+        lin_sq = vector3_length_squared (force) * inv_m * inv_m;
+    }
+    float inv_i_max_sq = 0.0f;
+    const math3 *inv_i = &rb -> inverse_inertia_tensor_local;
+    for (int i = 0; i < 3; i++) {
+        float v = inv_i -> matrix [i][i];
+        if (isfinite (v) && fabsf (v) > inv_i_max_sq) { inv_i_max_sq = fabsf (v); }
+    }
+    float ang_sq = vector3_length_squared (torque) * inv_i_max_sq * inv_i_max_sq;
+    return isfinite (lin_sq + ang_sq) && ((lin_sq + ang_sq) > 1e-12f);
+}
 // Apply a force at a centre of mass (perfect collision movement, linear movement only defined)
 void rb_apply_forces_perfect (rigidbody *rigid_body, vector3 force_applied) {
     if (!rigid_body) { return; }
@@ -756,7 +777,7 @@ void rb_apply_forces_perfect (rigidbody *rigid_body, vector3 force_applied) {
     if (!a3_vector3_is_finite (force_applied)) { return; }
     if (rigid_body -> static_state) { return; }
     /* MPE_TASK_13_2_FORCE_SLEEP_FIX_BEGIN */
-    if ((rigid_body -> is_sleeping) && (vector3_length_squared (force_applied) > 0.000001f)) {
+    if (rb_force_should_wake (rigid_body, force_applied, vector3_zero ())) {
         rigid_body -> is_sleeping = false;
         rigid_body -> sleep_timer = 0.0f;
     }
@@ -775,10 +796,8 @@ void rb_apply_forces_localised (rigidbody *rigid_body, vector3 force_applied, ve
     if (!a3_vector3_is_finite (force_applied) || !a3_vector3_is_finite (locale_impact)) { return; }
     if (rigid_body -> static_state) { return; }
     /* MPE_TASK_13_2_LOCALIZED_SLEEP_FIX_BEGIN */
-    if ((rigid_body -> is_sleeping) && (vector3_length_squared (force_applied) > 0.000001f)) {
-        rigid_body -> is_sleeping = false;
-        rigid_body -> sleep_timer = 0.0f;
-    }
+    /* The force-only check runs inside rb_apply_forces_perfect below; the
+     * torque contribution is checked once torque_generated exists. */
     /* MPE_TASK_13_2_LOCALIZED_SLEEP_FIX_END */
     rb_apply_forces_perfect (rigid_body, force_applied);
     // Torque = r * F (r = vector from Centre of Mass to the point of actual contact between objects)
@@ -795,6 +814,10 @@ void rb_apply_forces_localised (rigidbody *rigid_body, vector3 force_applied, ve
         relative_contact_vector = simd_scale (relative_contact_vector, inv);
     } vector3 torque_generated = vector3_cross (relative_contact_vector, force_applied);
     if (!a3_vector3_is_finite (torque_generated)) { return; }
+    if (rb_force_should_wake (rigid_body, force_applied, torque_generated)) {
+        rigid_body -> is_sleeping = false;
+        rigid_body -> sleep_timer = 0.0f;
+    }
     rigid_body -> torque_accumulator = simd_add (rigid_body -> torque_accumulator, torque_generated);
 } // Energy Computation
 float rb_get_kinetic_energy (rigidbody *rigid_body) {
@@ -835,8 +858,38 @@ static vector3 rb_rotor_predicted_omega (math3 inertia_local, vector4 orientatio
     vector4 Rp = vector4_normalisation (vector4_multiplication (rotor, orientation));
     math3 Rn = vector4_to_math3 (Rp);
     math3 Rnt = math3_transposition (Rn);
-    math3 In = math3_multiplication (Rn, math3_multiplication (inertia_local, Rnt));
-    return math3_multiplication_vector3 (math3_inverse (In), L);
+    /* TRUTH: a rotated world inertia can be near-singular even when the local
+     * tensor has a locked axis. math3d.h:238-242 requires R*I_local^-1*R^T;
+     * inverting the rotated tensor returns zero on every axis. */
+    math3 inv_local = math3_inverse (inertia_local);
+    math3 In_inv = math3_multiplication (Rn, math3_multiplication (inv_local, Rnt));
+    return math3_multiplication_vector3 (In_inv, L);
+}
+/* Dimensionless residual of the torque-free fixed point:
+ *   |I_world(R(omega)) * omega - L| / (|L| + 1)
+ * The old convergence test compared an angular-velocity step against a
+ * tolerance scaled by |L| (angular momentum): dimensionally invalid, and it
+ * let heavy bodies declare convergence after one iteration. */
+static float rb_rotor_momentum_residual (math3 inertia_local, vector4 orientation, vector3 L,
+                                          float delta_time, vector3 w) {
+    float wsq = vector3_length_squared (w);
+    vector4 rotor = vector4_identity ();
+    if (isfinite (wsq) && wsq > 0.0f) {
+        float wr = sqrtf (wsq);
+        double half = 0.5 * (double) wr * (double) delta_time;
+        double inv = 1.0 / (double) wr;
+        rotor = (vector4) {(float) det_cos (half), (float) ((double) w.x * inv * det_sin (half)),
+                           (float) ((double) w.y * inv * det_sin (half)),
+                           (float) ((double) w.z * inv * det_sin (half))};
+    }
+    vector4 Rp = vector4_normalisation (vector4_multiplication (rotor, orientation));
+    math3 Rn = vector4_to_math3 (Rp);
+    math3 Rnt = math3_transposition (Rn);
+    math3 Iw = math3_multiplication (Rn, math3_multiplication (inertia_local, Rnt));
+    vector3 Lp = math3_multiplication_vector3 (Iw, w);
+    vector3 d = simd_sub (Lp, L);
+    float denom = vector3_length (L) + 1.0f;
+    return (denom > 0.0f) ? vector3_length (d) / denom : INFINITY;
 } /* MPE_TASK_4.6T Newton fallback for the torque-free rotor.
    *
    * WHY: the plain fixed point w <- f(w) is linearly unstable at its own
@@ -866,7 +919,10 @@ static vector3 rb_rotor_predicted_omega (math3 inertia_local, vector4 orientatio
    * ZERO energy growth - never the explicit gyro pump. */
 static int rb_rotor_newton_solve (math3 inertia_local, vector4 orientation, vector3 L, float delta_time,
                                   vector3 w_start, vector3 *w_out) {
-    const float tol = 1e-4f * (vector3_length (L) + 1.0f);
+    /* g(w) is an angular-velocity residual (rad/s); scale by |omega|, never
+     * by |L| (kg*m^2/s). Momentum consistency is checked separately below. */
+    const float tol = 1e-6f * (vector3_length (w_start) + 1.0f);
+    const float momentum_tol = 1e-5f;
     /* Physical acceptance envelope for the root. Torque-free flow conserves
      * L and T, which pins |w| in [|L|/I_max, |L|/I_min] exactly (I_min/I_max
      * from the local diagonal; exact for the primitive shapes whose local
@@ -883,9 +939,10 @@ static int rb_rotor_newton_solve (math3 inertia_local, vector4 orientation, vect
     vector3 w = w_start;
     vector3 g0 = simd_sub (rb_rotor_predicted_omega (inertia_local, orientation, L, delta_time, w), w);
     float resid = vector3_length (g0);
+    float mres = rb_rotor_momentum_residual (inertia_local, orientation, L, delta_time, w);
     for (int it = 0; it < 12; it++) {
         if (!a3_vector3_is_finite (w)) { return 0; }
-        if (resid < tol) {
+        if ((resid < tol) && (mres < momentum_tol)) {
             /* Root found: accept only inside the physical envelope. */
             float wm = vector3_length (w);
             if ((wm < w_lo) || (wm > w_hi)) { return 0; }
@@ -935,6 +992,7 @@ static int rb_rotor_newton_solve (math3 inertia_local, vector4 orientation, vect
         w = w_best;
         g0 = simd_sub (rb_rotor_predicted_omega (inertia_local, orientation, L, delta_time, w), w);
         resid = vector3_length (g0);
+        mres = rb_rotor_momentum_residual (inertia_local, orientation, L, delta_time, w);
     }
     return 0;
 }
@@ -1039,8 +1097,17 @@ void rb_integrate_velocity (rigidbody *rigid_body, float delta_time, float linea
      * (a sphere has no gyroscopic term at all).
      */
     /* DESPOT-2026-10-01: exact ==0.0f misses denormal-torque (1e-38) and
-     * routes it to the L-conservation branch with a bogus L. Epsilon gate. */
-    if (vector3_length_squared (rigid_body -> torque_accumulator) < 1e-24f) {
+     * routes it to the L-conservation branch with a bogus L. The old absolute
+     * |tau|=1e-12 gate was mass-blind: meaningful torque on a tiny body was
+     * routed into the torque-free branch, where angular acceleration is
+     * zeroed. Gate on the angular acceleration the torque actually produces. */
+    float inv_i_max = 0.0f;
+    for (int ii = 0; ii < 3; ii++) {
+        float v = rigid_body -> inverse_inertia_tensor_local.matrix [ii][ii];
+        if (isfinite (v) && fabsf (v) > inv_i_max) { inv_i_max = fabsf (v); }
+    }
+    float torque_alpha_step = vector3_length (rigid_body -> torque_accumulator) * inv_i_max * delta_time;
+    if (!(torque_alpha_step > 1e-12f)) {
         math3 Il = rigid_body -> inertia_tensor_local;
         int isotropic = (fabsf (Il.matrix [0][0] - Il.matrix [1][1]) <= 1e-6f * fabsf (Il.matrix [0][0]) &&
                          fabsf (Il.matrix [1][1] - Il.matrix [2][2]) <= 1e-6f * fabsf (Il.matrix [0][0]));
@@ -1062,15 +1129,13 @@ void rb_integrate_velocity (rigidbody *rigid_body, float delta_time, float linea
                     float step = vector3_length (simd_sub (cand, w));
                     w_new = cand;
                     w = cand;
-                    /* The rotor for this dt is tiny (|w|*dt ~ 0.06 rad), so
-                     * 1e-4 relative is far below float resolution of the
-                     * orientation and is reached in a few passes.
-                     * DESPOT-2026-10-13: the scale is |L|, not the iterated
-                     * |Δw|/|w| — heavy/slow bodies (large L, tiny Δw) pass
-                     * early, light/fast converge late. Silent tolerance with
-                     * no gate; bounded here rather than fixed because the
-                     * live plant converges in a few passes either way. */
-                    if (step < 1e-4f * (vector3_length (L) + 1.0f)) {
+                    /* Both residuals must be dimensionless: |Δomega| is
+                     * scaled by |omega|, and the fixed point is accepted only
+                     * when the momentum it produces actually matches L. The
+                     * old |L|-scaled velocity test let massive bodies pass
+                     * after one pass and produced ~60% |L| drift. */
+                    float mom_residual = rb_rotor_momentum_residual (Il, R0, L, delta_time, w);
+                    if ((step < 1e-6f * (vector3_length (w) + 1.0f)) && (mom_residual < 1e-5f)) {
                         converged = 1;
                         break;
                     }

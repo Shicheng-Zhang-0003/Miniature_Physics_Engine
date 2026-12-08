@@ -26,16 +26,21 @@ Landed (ledger detail in `docs/MIG_BUILD_PLAN.md` §9; current head as of
 
 Still open from this train:
 
-- **Scene-save hull veto (SVF06)** — hull bodies refuse to persist; a
-  hull-aware scene format (v202?) is the candidate brick.
-- **`composite.max_parts` GUI-unreachable / schema cap mismatch** — both 6-menu
-  pages are full; a config-menu page 3 (or Composite page swap) is needed for
-  GUI reach. Config schema currently clamps `composite.max_parts` to 1..16
-  default 16, while WP7 7.0e raised `MIG_SPEC_MAX_PARTS`/`CAD_MAX_PARTS` to 64;
-  align schema/default/validation and document the intended runtime cap.
-- **N-gonal ring family (2.6.2)** — pending the trig-exception ruling:
-  (a) admit trig for ring generation with exact special cases gated
-  separately, or (b) exact-literal subset (n=3, 4) only.
+- **Scene-save hull veto (SVF06) — LANDED as scene v203.** Hull bodies now
+  persist catalog kind + `(s,h)` stamps, analytic flag, stable ids,
+  kinematics and materials; geometry rebuilds from the catalog on load.
+  v202-and-older files containing type 5 still fail closed. Gate
+  `audit_hull_scene_persistence`.
+- **`composite.max_parts` GUI-unreachable — schema cap aligned.** Both 6-menu
+  pages are full; a config-menu page 3 (or Composite page swap) is still needed
+  for GUI reach. WP7 7.0e raised `MIG_SPEC_MAX_PARTS`/`CAD_MAX_PARTS` to 64;
+  the schema now accepts 1..64 while keeping the shipped P2 default of 16, so
+  raising the cap is opt-in via shell/env/C and never changes default behavior.
+  Gate: `audit_config_snapshot` (64 accepted, 65 refused).
+- **N-gonal ring family (2.6.2) — LANDED as option (b).** Exact-literal
+  frustum/pyramid/bipyramid builders for n=3,4 only, with face-count and
+  mass-property oracles; larger n still needs an explicit trig/literal
+  ruling. Gate `audit_ngonal_ring_family`.
 - **Standing-spawn orientation** — hulls/polyhedra rest per the catalog's
   lying-flat convention; the pending user ruling touches 2.6.5's pinned
   rest heights (√3/3, h/4).
