@@ -50,6 +50,11 @@ static pthread_mutex_t s_pool_lock = PTHREAD_MUTEX_INITIALIZER;
  * protects each publication but would still let a second stepping thread
  * replace the first world's phase while its workers are running. */
 static pthread_mutex_t s_pool_dispatch_lock = PTHREAD_MUTEX_INITIALIZER;
+/* PID that created the persistent pool. A forked child inherits pool
+ * memory + cond vars but NOT worker threads; dispatching would wait
+ * forever. Track ownership so children run serial without touching any
+ * inherited locks. */
+static int s_pool_owner_pid = 0;
 static pthread_cond_t s_pool_work_cond = PTHREAD_COND_INITIALIZER;
 static pthread_cond_t s_pool_done_cond = PTHREAD_COND_INITIALIZER;
 static volatile int s_pool_tasks_total = 0;
@@ -175,12 +180,25 @@ static int mpe_thread_count (void) {
     return threads;
 }
 static void mpe_pool_init (void) {
+    /* Forked children inherit pool memory but not pool workers. Reset
+     * serial WITHOUT locking inherited mutexes or joining absent threads. */
+    int current_pid = getpid ();
+    if (s_pool_threads > 1 && s_pool_owner_pid != current_pid) {
+        s_pool_threads = 1;
+        s_pool_owner_pid = current_pid;
+        s_pool_tasks_total = 0;
+        s_pool_tasks_done = 0;
+        s_pool_shutdown = 0;
+        MPE_ATOMIC_STORE_n (&s_pool_tasks_remaining, 0, MPE_ATOMIC_RELEASE);
+        return;
+    }
     /* DESPOT-2026-10-19: serialize lazy creation. Two threads stepping two
      * independent worlds could previously both enter here and create two
      * overlapping teams (or double-set s_pool_threads), which desynced the
      * worker wait counters. */
     pthread_mutex_lock (&s_pool_lock);
     if (s_pool_threads > 0) { pthread_mutex_unlock (&s_pool_lock); return; }
+    s_pool_owner_pid = getpid ();
     s_pool_threads = mpe_thread_count ();
     {
         const char *chunked = getenv ("MPE_POOL_CHUNKED");
@@ -206,6 +224,19 @@ static void mpe_pool_init (void) {
 static void mpe_pool_parallel_for (int start, int end, mpe_pool_func_t func, void *data) {
     int n = end - start;
     if (n <= 0) { return; }
+    /* Fork safety: in a forked child the pool's worker threads do not
+     * exist. Never lock inherited mutexes / wait on inherited condvars;
+     * run inline. This also protects CLI/test harnesses that capture
+     * stderr by fork+exec-style children while MPE_THREADS > 1. */
+    if (s_pool_threads > 1 && s_pool_owner_pid != getpid ()) {
+        s_pool_threads = 1;
+        s_pool_owner_pid = getpid ();
+        s_pool_tasks_total = 0;
+        s_pool_tasks_done = 0;
+        MPE_ATOMIC_STORE_n (&s_pool_tasks_remaining, 0, MPE_ATOMIC_RELEASE);
+        func (data, start, end);
+        return;
+    }
     int threads = s_pool_threads;
     if ((threads <= 1)) {
         func (data, start, end);
