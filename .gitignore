@@ -16,6 +16,8 @@
 engine
 mpe-tui
 mpe-tui.d
+mpe-small
+mpe-small.d
 test_*
 build/
 .fixes_generation_1/

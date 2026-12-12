@@ -194,6 +194,18 @@ else
 	$(CC) $(RELEASE_CFLAGS) $(DETERMINISM_FLAGS) $(OBJECTS) $(LIBS) $(HARD_LIBS) -o engine$(EXE_EXT)
 endif
 
+# ---- mpe-small: standalone scene CLI (small-engine slice) ----
+# Curated link (same pattern as mpe-tui): CLI main + headless-tested core
+# + scene v203 sources. NOT part of the engine binary; no renderer,
+# prefab, asset.
+# scene/scene_init.c is NOT linked: the CLI provides stub TU-bound scene
+# hooks (same pattern as tests/scene_roundtrip_test.c) because scene
+# loading exercises them.
+SMALL_CLI_SRCS := tools/small_engine_cli.c tools/small_engine_cli_stubs.c
+SMALL_CLI_CORE = $(MPE_TEST_CORE) $(SCENE_TEST_SRCS)
+mpe-small: $(SMALL_CLI_SRCS) $(SMALL_CLI_CORE)
+	$(CC) $(RELEASE_CFLAGS) $(DETERMINISM_FLAGS) $(SMALL_CLI_SRCS) $(SMALL_CLI_CORE) $(LIBS) $(HARD_LIBS) -o mpe-small$(EXE_EXT)
+
 # ---- Headless test binary (no GTK/GL deps) ----
 headless:
 	$(CC) $(CFLAGS) -DMPE_HEADLESS headless_main.c $(MPE_TEST_CORE) $(MPE_TEST_LIBS) -o test_headless$(EXE_EXT)
@@ -334,7 +346,7 @@ tui-smoke: build_tui
 	./mpe-tui$(EXE_EXT) --snapshot 60 --scene demo --solver seq-impulse --broadphase hash > $(TUI_OUT)/demo_hash.log
 	@echo "[PASS] tui-smoke: all scenes dump finite state"
 
-.PHONY: clean distclean debug release install installcheck check-deps check-deps-tui check-flags check-new-files help mpe-tui build_tui tui-smoke plugins mfs_ecosystem$(PLUGIN_EXT) ecosystem/mfs/mfs_ecosystem$(PLUGIN_EXT) headless build_suite test_suite test_suite_all
+.PHONY: clean distclean debug release install installcheck check-deps check-deps-tui check-flags check-new-files help mpe-tui mpe-small build_tui tui-smoke plugins mfs_ecosystem$(PLUGIN_EXT) ecosystem/mfs/mfs_ecosystem$(PLUGIN_EXT) headless build_suite test_suite test_suite_all
 
 -include $(DEPS)
 
