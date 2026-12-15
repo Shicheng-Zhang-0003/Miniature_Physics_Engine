@@ -1,5 +1,18 @@
 # MFS — overarching module ecosystem ("mfs-simulator")
 
+> **Status 2026-12-14: the suite is 38/38, gated 5/0, 12 ungated info
+> diags.** The MIG composite robot path was rebuilt for parity with the
+> body-based twin: the composite builder now authors wheel parts in world
+> coordinates (the old assembly-local authoring buried the COM at the
+> origin), applies motor presets (they were zeroed — a second root cause),
+> stamps the tire friction pair at body level (the contact solver reads
+> body-level friction for composite contacts), and the drive tick runs the
+> child's exact per-wheel pipeline on an explicit spin state. A/B parity
+> moved from +113%/+47% (straight/pivot over-delivery) to +0.8%/+4.1%
+> (strafe −6.5%, half-forward −24.5% launch transient, bounded). Full
+> write-up: `docs/KNOWN_FAILURES.md` → `[COMPOSITE-PARITY]`; model notes:
+> `docs/MODELS.md` §5a.
+
 > **Status 2026-11-29: the suite is 38/38, gated 5/0, 12 ungated info
 > diags.** The relative-motion rolling law is opt-in
 > (`world->rolling_relative_policy`, default off), so the historical tank
@@ -83,7 +96,7 @@ v16R1/src/ecosystem/mfs/                  # MFS root ("mfs-simulator")
   readme.md                              # this file
   Makefile                               # unified standalone build (thin .so, build/ objs)
   mfs_sources.mk                         # canonical engine+FTC file lists (mirrored in build_tests.sh)
-  build_tests.sh                         # FTC/robotics test build + run (17 gated (unified) + build checks + ungated diags)
+  build_tests.sh                         # FTC/robotics test build + run (38 gated (unified) + build checks + ungated diags)
   mfs_ecosystem.c                        # overarching descriptor: registers
                                          #   modules/module_1 + modules/ftc
   mfs_internal.c/.h                      # internal static module registry

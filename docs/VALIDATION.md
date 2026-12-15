@@ -1,10 +1,11 @@
 # MPE External Validation
 
-> Current head note (2026-11-29): core verification remains green (quick
-> 131/131 checks, physics 178/178, suite 117 total = 115 blocking + 2
-> diag-informational, full profile 407 checks / 405 passed / 2 xfailed /
-> 30 informational / 0 blocking failures, MFS 38/38 with 5 gated pass,
-> MGB 44/0, tui-smoke and `tui-shell-contract` PASS). Determinism CI covers
+> Current head note (2026-12-14): core verification remains green (quick
+> 134/134 checks, canonical suite 120 total = 118 blocking + 2
+> diag-informational, MFS 38/38 with 5 gated pass and 12 info-diags).
+> Last full-profile record (2026-12-07): 413 checks / 411 passed / 2 xfailed
+> / 30 informational / 0 blocking failures, MGB 44/0, tui-smoke and
+> `tui-shell-contract` PASS. Determinism CI covers
 > `{gcc, clang} × {-O0, -O2} × MPE_THREADS=1/4/8`. This document is the
 > external-reference validation ledger;
 > it complements the regression gates.

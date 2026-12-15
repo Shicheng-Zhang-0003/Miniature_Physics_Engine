@@ -23,8 +23,11 @@ exact IEEE `+ - * / sqrt` + fixed-coefficient polynomials (`det_math.h`) +
 - SAT-15 + S-H clip exact; slop admission `pen≥-slop→0` (Box2D linearSlop).
   Candidate 4-point max-area greedy is heuristic (keeps 4, measured) AND
   degenerate at keep_count==1 (centroid==keep[0] → all areas 0 → clip-order
-  pick; farthest-point reseed ticketed). Parallel-edge 2nd contact gated by
-  `spread>0.05` (small boxes ≤0.1 stay single-point — scale-dependent tip).
+  pick; farthest-point reseed ticketed). Parallel-edge extra contacts are
+  gated by `contact_spread > 1e-6` with `parallel_alignment > 0.95` and
+  1e-12 dedup (`collision_narrowphase.c:540`): any resolvable spread yields
+  the 2nd contact, so small boxes no longer stay single-point (the old
+  `spread>0.05` scale-dependent tip was fixed 2026-10-20).
 - Sequential impulse exact per Catto; every manifold visited 2× per iteration
   (knob undercounts 2×). No warm start on any row (cold normal, cone-killed
   tangent); 96-128 iters for 10-high stack (12-30× Catto 4-8). Buckling guard
@@ -87,9 +90,10 @@ exact IEEE `+ - * / sqrt` + fixed-coefficient polynomials (`det_math.h`) +
   v203 hull persistence, opt-in rolling relative-motion resistance, hash-state
   angular velocity, det_reduce_pi4 fallback, anisotropy cache stamp/fields,
   pool grain planning, buckling-guard retirement, and observer-alpha scaling.
-  Canonical suite: 117 total (115 blocking + 2 diag-informational); quick
-  profile: 131/131 checks green; full profile: 407 checks / 405 passed /
-  2 xfailed / 30 informational / 0 blocking failures.
+  Canonical suite: 120 total (118 blocking + 2 diag-informational); quick
+  profile: 134/134 checks green (2026-12-14). Last full-profile record
+  (2026-12-07): 413 checks / 411 passed / 2 xfailed / 30 informational /
+  0 blocking failures.
 - Hash `physics_world_hash_state()` covers ids/type, position, linear AND
   angular velocity, and orientation (mass, sleep, joints, forces omitted;
   translation/spin lockstep only). CRC32 table `pthread_once`.

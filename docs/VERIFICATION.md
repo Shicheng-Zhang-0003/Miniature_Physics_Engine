@@ -1,14 +1,14 @@
 # Verification Suite
 
-> Current snapshot (2026-11-29): quick 131/131 checks green; physics
-> 178/178 checks green; canonical suite 117 total (115 blocking + 2
-> diag-informational); full profile 407 checks / 405 passed / 2 xfailed /
-> 30 informational / 0 failed / 0 blocking failures; MFS 38/38 gates
-> (5 gated pass, 12 info-diags); MGB 44/0; tui-smoke and the scripted
-> `tui-shell-contract` gate PASS. CI covers `{gcc, clang} × {-O0, -O2} ×
-> MPE_THREADS=1/4/8` and requires one 12-island state hash across all 12
-> fresh processes; locally `82eb2bde` at gcc/-O0 and clang/-O2 for
-> `MPE_THREADS=1/2/4/8`. `make everything` audit not run in this slice.
+> Current snapshot (2026-12-14): quick 134/134 checks green; canonical
+> suite 120 total (118 blocking + 2 diag-informational); MFS 38/38 gates
+> (5 gated pass, 12 info-diags). Last full-profile record (2026-12-07):
+> 413 checks / 411 passed / 2 xfailed / 30 informational / 0 blocking
+> failures; MGB 44/0; tui-smoke and the scripted `tui-shell-contract` gate
+> PASS. CI covers `{gcc, clang} × {-O0, -O2} × MPE_THREADS=1/4/8` and
+> requires one 12-island state hash across all 12 fresh processes; locally
+> `82eb2bde` at gcc/-O0 and clang/-O2 for `MPE_THREADS=1/2/4/8`.
+> `make everything` audit not run in this slice.
 
 The unified test runner provides `quick`, `physics`, and `full` profiles:
 

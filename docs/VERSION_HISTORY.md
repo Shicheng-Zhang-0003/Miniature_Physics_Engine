@@ -1,6 +1,28 @@
 # Version History
 
-- **current head — 2026-12-07 (uncommitted post-V1.6-RC1 audit):** 32 `audit_*`
+- **current head — 2026-12-14 (MFS composite parity + documentation truth
+  pass):** the MIG composite robot was rebuilt for parity with the body-based
+  twin — builder geometry fixed (world-coordinate wheel parts; the old
+  assembly-local authoring buried the COM at the origin), motor presets
+  actually applied (they were zeroed), tire friction stamped at body level
+  (the contact solver reads body-level friction for composite contacts), and
+  the drive tick replaced with the child robot's exact per-wheel pipeline on
+  an explicit spin state. A/B parity moved from +113%/+47% (straight/pivot
+  over-delivery) to +0.8%/+4.1%, with bounded strafe (−6.5%) and half-forward
+  (−24.5% launch transient) residuals — `v16R1/src/ecosystem/mfs/docs/KNOWN_FAILURES.md`
+  → `[COMPOSITE-PARITY]`, model notes in `MODELS.md` §5a. Documentation pass:
+  the stale "separate GUI/headless step paths, driven robots differ ~2.7%"
+  claim (false since the 2026-10-23 single-driver unification) corrected in
+  `docs/LIMITATIONS.md` + `v16R1/KNOWN_LIMITATIONS.md`; the stale
+  `spread>0.05` parallel-edge gate claim corrected to the shipped
+  `1e-6` gate (`collision_narrowphase.c:540`) in
+  `v16R1/docs/NUMERICAL_GUARANTEES.md`; broken doc links re-pointed
+  (v15S-path links, removed release-notes files); verification snapshots
+  refreshed with dated numbers. Quick profile 134/134, canonical suite 120
+  (118 blocking + 2 diag-informational), MFS 38/38 gated 5/0 (2026-12-14).
+  Full profile not re-run in this slice; last record 2026-12-07 (413/411,
+  MGB 44/0).
+- **2026-12-07 (uncommitted post-V1.6-RC1 audit):** 32 `audit_*`
   regressions plus MIG/CAD/scene/release hardening. Quick profile 134/134
   checks green, canonical suite 120 total (118 blocking + 2
   diag-informational), full profile 413 checks / 411 passed / 2 xfailed /
@@ -132,7 +154,8 @@ fixes". `MPE_THREADS` 1/4/8 twins re-verified md5-identical.
 
 - **v15R3 (release)** — configuration system, physics-truth pass, full
   constraint framework, TUI debugger + snapshot suite, 29/29 headless green.
-  Release notes: [`release_notes_v15R3.md`](../release_notes_v15R3.md).
+  Release notes: `release_notes_v15R3.md` (removed from the tree 2026-10-26;
+  recover with `git show 7f06d5e:release_notes_v15R3.md`).
 - **v15R2** — config-system hardening + MFS robotics (prior RC, parked now
   consolidated in `v15S/src/ecosystem/mfs/`).
 - **v1.4 Alpha RC3** — domain-driven restructure, spatial-hash broadphase,
@@ -142,5 +165,5 @@ fixes". `MPE_THREADS` 1/4/8 twins re-verified md5-identical.
   raycast selection.
 - **v1.3** — established instanced rendering and spatial-hash direction.
 
-See [`v15S/evolution.txt`](../v15S/evolution.txt) for the full lineage back
+See [`v16R1/evolution.txt`](../v16R1/evolution.txt) for the full lineage back
 to stage 0.

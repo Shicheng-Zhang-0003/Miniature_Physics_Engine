@@ -6,13 +6,14 @@
 
 ## Vibe Coded Industries Production 1
 
-> **STATUS: STABLE — VERIFIED (active development).** Quick profile
-> 131/131 checks green (0 blocking, 2 informational), canonical C suite
-> 117 total (115 blocking physics/MIG/CAD/audit gates + 2 diag-informational),
+> **STATUS: stable, verified 2026-12-14 (active development).** Quick profile
+> 134/134 checks green (0 blocking, 2 informational), canonical C suite
+> 120 total (118 blocking physics/MIG/CAD/audit gates + 2 diag-informational),
 > MFS unified suite 38/38 gates green (5 gated pass / 0 fail, 12 info-diags),
 > determinism matrix `{gcc, clang} × {-O0, -O2} × MPE_THREADS=1/4/8` pinned to
-> one 12-island state hash (`82eb2bde`). Full profile: 407 checks / 405 passed /
-> 2 xfailed / 30 informational / 0 failed / 0 blocking; MGB 44/0. Remaining
+> one 12-island state hash (`82eb2bde`). Last full-profile record
+> (2026-12-07): 413 checks / 411 passed / 2 xfailed / 30 informational /
+> 0 failed / 0 blocking; MGB 44/0. Remaining
 > xfails are documented pre-existing limitations, not regressions.
 >
 > **Active head:** `v16R1` (external tag/release: `V1.6-RC1`, pushed 2026-11-22). GTK4

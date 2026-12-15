@@ -71,8 +71,8 @@ and the CAD editor model (WP8 first slice).
 | Document | Contents |
 |---|---|
 | [`docs/VERSION_HISTORY.md`](VERSION_HISTORY.md) | Release lineage v1.2-alpha → v16R1 |
-| [`release_notes_v15S.md`](../release_notes_v15S.md) | Current release notes (historical findings on shooting / intake correctness) |
-| [`release_notes_v15R3.md`](../release_notes_v15R3.md) | v15R3 record, as tagged (`a3_release_freeze = 1`) — restored 2026-10-25 after the v15S release commit deleted it while three docs still cited it |
+| [`release_notes_v16R1.md`](../release_notes_v16R1.md) | Current release notes (V1.6-RC1, 2026-11-22) |
+| [`V1.6-RC1_RELEASE_NOTES.md`](../V1.6-RC1_RELEASE_NOTES.md) | External-tag release notes (external designation V1.6-RC1) |
 | `fix_log.txt` | Execution history of fix scripts (tracked intentionally; see `.gitignore`) |
 
 ## MFS robotics sub-documents (`v16R1/src/ecosystem/mfs/docs/`)
@@ -95,4 +95,8 @@ its row **and** fix anything that points at it (search first:
 `v16R1/docs/AUDIT_REPORT_2026-10-21.md`, `v16R1/docs/EXTERNAL_VERIFICATION.md`,
 `v16R1/how_to_use.md`, the whole MFS sub-document section, and link-rotted
 `release_notes_v15R3.md` — that is exactly the drift class this rule guards
- against.
+ against. (The same class struck again twice after that note was written:
+`release_notes_v15S.md` was removed at the V1.6-RC1 cutover (`1ce8de2`) and
+`release_notes_v15R3.md` was deleted again in `18a413b`; both remain
+recoverable from git history, and the rows above now point only at files
+that exist.)
