@@ -231,10 +231,10 @@ fabricated-tank-target failure retracted on 2026-09-29.
 
 ---
 
-## [MOTOR-III] Disturbance observer feeds shaping back as external load (OPEN, root-caused further)
+## [MOTOR-III] Disturbance observer feeds shaping back as external load (OPEN, measured 2026-12-07, no landable variant)
 
 This is the blocker for [MOTOR-I]/[MOTOR-II], and fixing it revealed a second
-problem. Recorded 2026-09-29.
+problem. Recorded 2026-09-29; full variant matrix measured 2026-12-07.
 
 > DESPOT-2026-10-14 status note (read first): the free-speed observer-armed
 > number quoted anywhere as "-61.3% limit cycle" is RETIRED for the
@@ -256,29 +256,84 @@ problem. Recorded 2026-09-29.
   which raises back-EMF, which LOWERS delivered current — a positive
   feedback path from the shaping stages back into torque, bounded only by the
   +/-2x-stall clamp.
-- **Attempted fix (verified directionally, NOT applied):** reference the
-  torque actually banked into the axle (post-shaping). Measured effect on its
-  own: mecanum strafe transmit 0.87 m -> **1.26 m** (+45%) and odometry
-  distance error -> 11%. So the fix is directionally right and large.
-- **WHY IT IS STILL NOT APPLIED — the new finding:** with the corrected
-  reference, the motor STALL endpoint breaks. Measured T7 output torque
-  **2.21 N·m against a 3.73 N·m spec (40.7% low)**, from
-  `load_torque = -2.079`.
-  Cause: a disturbance observer measures the gap between predicted and actual
-  acceleration. At a BLOCKED rotor (wheel held at zero) it reads "I delivered
-  2.2 N·m and nothing happened" and infers a braking load of -2.2, which
-  lowers the next tick's prediction, which lowers the delivered torque. That
-  is a ratchet, not convergence: a stalled motor can never hold stall torque
-  against any observer that cannot distinguish "externally held" from
-  "loaded".
-- **To land it properly**, the observer needs to recognise a blocked rotor
-  rather than treating it as load. A workable form: treat
-  `|I*(w - w_pred)/dt|` exceeding a fraction of output stall as SATURATION —
-  the wheel is being held, so freeze the load estimate at its last value
-  (and, if it stays saturated, drive it to zero) instead of accumulating a
-  braking term. Only then should the correct motor model from [MOTOR-II] be
-  re-applied; doing it in the other order destabilises the stall endpoint, and
-  doing both at once zeroes drive entirely (measured: strafe transmit 0.00 m).
+
+- **Correction (2026-12-07) to the 2026-09-29 "40.7% ratchet" claim below:**
+  that measurement predated the Q-filter and misread its own number. The
+  solve is SELF-CORRECTING at a blocked rotor, not a ratchet: a lower
+  predicted `w_end` lowers back-EMF, which RAISES current — negative
+  feedback. Re-measured with the banked reference and the Q-filter on the
+  T7 rig (four 26.9:1 motors, wheels forced to 0, ten ticks): the published
+  stall torque converges honestly to **3.34 N·m against a 3.7265 N·m spec
+  (-10.3%)**, and the gap is the pack sag plus copper heat the electrical
+  twin itself reports — not observer error. The 40.7%-low number is
+  retracted.
+
+- **Variant matrix (2026-12-07, `tests/composite_ab_probe.c` A/B against the
+  child-body robot, all other engine changes held fixed; suite = full MFS
+  `--all`):**
+
+  | Variant | suite | straight (comp vs child) | strafe | pivot dyaw err | half-fwd |
+  |---|---|---|---|---|---|
+  | shipped raw reference | 38/38 | 2.0268 vs 2.0106 (+0.8%) | -3.4953 vs -3.7402 (-6.5%) | +0.328 | 1.0870 vs 1.4396 (-24.5%) |
+  | banked reference (composite publish only) | 38/38* | 1.1010 (-45.7%) | -3.4525 | +0.257 | 0.7165 (-50.4%) |
+  | banked + reworked blocked-rotor gate | 38/38* | 1.1010 | -3.4525 | +0.257 | 0.7165 |
+  | banked, both paths publish | tank 2 checks, thermal_137 1 check FAIL | — | — | — | — |
+  | split landing (composite publish + handshake gate) | 37/38 (thermal_137 phase B) | 1.1010 | -3.4525 | +0.257 | 0.7165 |
+  | freeze-gate variant | tank heading 2.82 -> 1.27 | — | — | — | — |
+
+  *composite_ab is ungated on transmit magnitude; the 38/38 rows pass the
+  suite but lose the parity the probe exists to measure.
+
+- **Why the banked reference loses (mechanism):** on the composite straight
+  drive the wheel spin settles ABOVE the diode's no-load bound
+  (`wfree = V/(kv*gear) * 1.155` — the 1.155 is an empirically tuned
+  margin). The diode zeroes the delivered torque there; the raw reference
+  books the blocked twin as "load", and the solve re-applies it as
+  compensation — which happens to be the physically correct regenerative
+  braking the over-restrictive diode blocks. The honest booking obeys the
+  diode strictly, the observer stops compensating, and the composite coasts
+  down: straight transmit halves. The raw reference is wrong by its own
+  definition and still measures better, because the diode over-blocks first.
+  Fixing the observer reference before the diode/regen split makes the
+  system worse, not better.
+
+- **Why the child path cannot take the honest reference either:** the old
+  raw-reference booking under-books load during launches (booked ~zero
+  torque for the first ticks), which feathered the child haul into its
+  cone-limited regime. The honest booking delivers full electrical torque
+  into a cone-limited contact (13.7:1 stall 1.83 N·m > cone torque
+  0.88 N·m at mu*n_share), the wheels break away, the burnout regulation
+  slams to its 0.15 floor, and each cut dip cedes force to the brake:
+  measured thermal_137 phase B, split landing: 7.5 A total draw against the
+  historical 15.2 A, bus 12.350 V above the strict < 12.35 sag gate; full
+  both-path landing: the haul slides away entirely (total I = -2.64 A regen,
+  bus 12.958 V). The gated child baselines (tank pivot, thermal_137 dyno)
+  encode the feathered launch.
+
+- **Variants measured and rejected:** (1) freeze-gate (freeze the filtered
+  load when |residual| > 0.5*stall): blocks legitimate stall-grade load
+  convergence, tank heading 2.82 -> 1.27 rad — the Q-filter already bounds
+  the transient and freezing it defeats sustained-load tracking. (2)
+  Reworked blocked-rotor gate (trigger |command| >= 0.95 instead of the
+  bus-voltage-sensitive |tau_exp| >= 0.95*stall_out, publish the negated
+  reference instead of -stall_out): neutral on the probes at a fresh bus,
+  fixes a real T7 diagnostic artifact (the historical trigger drops out
+  under pack sag: period-4 spike/collapse, published stall readings
+  3.73 -> 3.69 -> 0.67 -> 0.80 -> 3.73 N.m), but its honest publish
+  over-drives the child launch exactly like the reference change — it only
+  helps once the diode/regen split is fixed. (3) Gate on the sign of
+  tau_exp_prev crossing: regen spikes at reversing commands.
+
+- **To land it properly** (order matters, all three measured as necessary):
+  (a) rework the free-speed diode so delivered torque at overspeed is the
+  physically correct regen braking without observer compensation (and
+  replace or justify the 1.155 margin with the actual ESC blocking model);
+  (b) then reference the banked (post-shaping) torque, with the launch
+  transient handled by the burnout regulation rather than by baseline
+  feathering; (c) then re-derive the child launch baselines (tank pivot,
+  thermal_137 phase B) with cause chains. The shipped raw reference stays:
+  it is wrong by definition and right by measurement, and the gated suite
+  (38/38) passes with it.
 
 ## [OBSERVER-Q] Unfiltered disturbance observation was bang-bang (FIXED 2026-10-14)
 
@@ -773,13 +828,21 @@ failure that has nothing to do with the restitution it meant to exercise.
 The `external_truth` gate places its slab with the top at exactly `y = +1.0`,
 clear of the boundary, and says why.
 
-### [GRAVITY-BIAS] Engine gravity is +0.0342% off `g_n` (OPEN, now measured)
+### [GRAVITY-BIAS] Engine gravity was +0.0342% off `g_n` (FIXED 2026-12-14)
 
-`world.gravity` defaults to `-9.81`; the standard value is `9.80665`, exact.
-The bias is small but systematic and enters every normal load, so it scales
-every friction budget and rolling-resistance term. Now *reported* by the
-`external_truth` gate rather than left implicit in a default. Correcting the
-engine default is a 475-tree change and is out of MFS scope.
+`world.gravity` defaulted to `-9.81`; the standard value is `9.80665`, exact.
+The bias was small but systematic and entered every normal load, so it scaled
+every friction budget and rolling-resistance term. FIXED: the engine default
+is now `-9.80665` (`mpe_config_schema.c`, 475 tree), and the MFS suite passes
+38/38 on it.
+
+Suite interaction, verified: the `mfs_suite_b` stopping-distance and
+energy references keep the textbook `9.81` as their analytic constant
+(stopping distance `v0²/(2·0.3·9.81)`, energy `E0 = m·9.81·10`). With the
+sim at `9.80665` the sim-vs-reference bias flips sign and measures
+−0.0342% — absorbed by the 35% stopping-distance gate and the 10%
+energy-balance gate (both green, full suite). `external_truth` continues
+to report the sim gravity against `g_n`.
 
 ### Retracted during this audit — recorded because it nearly shipped
 
@@ -2201,12 +2264,36 @@ above are from the same log.
   transient (bounded, decays over the window) and is documented in the
   tick header comment. `composite_ab`, `composite_odometry`,
   `composite_build`, `composite_toggle` all PASS.
-- **Not fixed here (engine-level, tracked):** composite contacts read
-  body-level friction — per-part tire friction on a composite body is
-  not expressible to the solver until the solver consumes part-pool
-  materials. The builder pins body-level fields to the tire values,
-  which is correct for a uniform-tire robot and would need revisiting
-  for mixed-tread composites.
+- **Idle parity (measured 2026-12-14, pushed-idle probe matrix):** both
+  twins idle as locked-wheel sliders. The earlier claim that a pushed
+  child back-drives its idle wheels through engine friction is RETIRED
+  as false — measured child hub spins stay 0.000 rad/s under 0.8 m/s
+  shoves along BOTH the roll axis (coast 8.2 cm) and the axle axis
+  (3.0 cm); engine hub friction never spins the wheels. The composite
+  matches in kind (spin state contact-decoupled, half-stop idle brake,
+  body friction 0.9/0.7): 4.0 cm on either axis. An idle back-drive
+  closure was built and measured to roll the composite (94.9 cm shove
+  coast, spins ±1.16 rad/s) and was REJECTED — the child does not roll
+  at idle either, so back-driving breaks parity 12x instead of closing
+  it. Residual gap: the composite stops ~2x faster at idle (4.0 vs 8.2
+  cm roll-axis shove; 7.8 vs 16.2 cm drive-release coast) because the
+  child's chassis weight reaches the floor through its revolute joints
+  and underloads the hub contacts — a child-side modeling artifact,
+  documented here rather than reproduced.
+- **Per-part materials (fixed upstream 2026-12-14):** composite contacts
+  used to read body-level friction only — per-part tire friction on a
+  composite body was not expressible to the solver. The solver now
+  consumes per-part materials through an emission-stamp design
+  (`collision_mechanics.h` `contact_point_data.mu_static/mu_kinetic/
+  e_restitution/has_material`): the two composite emission sites resolve
+  each side (part pool for a composite side, the body's own fields
+  otherwise), apply the solver's exact guards, and stamp the combined
+  min; the friction sweep, the warm-start cone projection, the snapshot
+  and the Poisson restitution read all consume the stamp when
+  `has_material` is set. `has_material = 0` (every zero-initialized
+  contact and every plain-pair path) keeps the legacy body-level read
+  bit-identical. The builder's body-level pin to the tire values remains
+  as the fallback for unstamped parts.
 - **Verification:** MFS unified suite 38/38 (gated 5/0, 12 info-diags);
   engine quick profile 134/134, 0 blocking (2026-12-14). The standalone
   461-MFS mirror was rebuilt and re-run after the sync (same counts).

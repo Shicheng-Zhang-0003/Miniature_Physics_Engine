@@ -824,12 +824,27 @@ int mfs_robot_build_composite (physics_world *world, ftc_robot *robot, float x, 
  * R_body * (1,0,0). The old 90-degree-about-Z part orientation laid the
  * discs flat in the floor plane.
  *
- * Known, bounded divergence from the child (idle only): a pushed child
- * robot back-drives its idle wheels through engine friction; the composite
- * spin state is not contact-coupled at idle (its part friction brakes the
- * BODY; the spin decays through the regen damper + rolling resistance).
- * Idle spin reaches 0 in ~2 ticks (half-stop brake), so the window is
- * transient. */
+ * Idle parity (measured 2026-12-14, pushed_idle_probe matrix): BOTH twins
+ * idle as locked-wheel sliders — the earlier claim here that "a pushed
+ * child robot back-drives its idle wheels through engine friction" is
+ * RETIRED as false. Measured: shove the child at 0.8 m/s along the roll
+ * axis AND along the axle axis — the hub spins stay 0.000 rad/s in both
+ * (engine hub friction decelerates the rigid bodies without spinning
+ * them), coast 8.2 cm (roll axis) / 3.0 cm (axle axis). The composite
+ * idle behaves the same way in kind (spin state decoupled from contact,
+ * decays through the half-stop idle brake; body-level 0.9/0.7 friction
+ * drags the rigid body): coast 4.0 cm on either axis. An idle back-drive
+ * closure (run the analytic impulse closure at idle with dv_a_motor = 0,
+ * body friction stood down) was BUILT and MEASURED and REJECTED: it
+ * back-drove the composite to true rolling (coast 94.9 cm, spins
+ * +/-1.16 rad/s, |wr - v| < 0.015) — 12x the child's shove coast and
+ * nothing like it in kind, because the reference does not roll either.
+ * Residual measured magnitude gap (composite stops ~2x faster at idle:
+ * 4.0 vs 8.2 cm roll-axis shove, 7.8 vs 16.2 cm drive-release coast):
+ * the child's hub contacts carry less than m*g/4 each because the
+ * chassis weight reaches the floor through the revolute joints, an
+ * artifact of the child's own body decomposition — matching it would
+ * mean reproducing a joint-solver artifact, not physics. */
 
 static void ftc_robot_drive_composite (physics_world *world, ftc_robot *robot, float dt,
                                        float yaw_gov, float terminal_voltage) {
