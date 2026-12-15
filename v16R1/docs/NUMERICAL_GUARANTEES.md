@@ -21,9 +21,11 @@ exact IEEE `+ - * / sqrt` + fixed-coefficient polynomials (`det_math.h`) +
 - Inertias exact: sphere `(2/5)mr²`, box `(m/12)(h²+d²)`, cylinder axial
   `½mr²` + transverse `(m/12)(3r²+L²)`, axle X.
 - SAT-15 + S-H clip exact; slop admission `pen≥-slop→0` (Box2D linearSlop).
-  Candidate 4-point max-area greedy is heuristic (keeps 4, measured) AND
-  degenerate at keep_count==1 (centroid==keep[0] → all areas 0 → clip-order
-  pick; farthest-point reseed ticketed). Parallel-edge extra contacts are
+  Candidate 4-point max-area greedy is heuristic (keeps 4, measured). The
+  keep_count==1 degenerate (centroid==keep[0] → all areas 0 → clip-order
+  pick) is reseeded by farthest point (Ericson RTCD 7.3.4 / Box2D 2-point
+  reduction spirit), implemented 2026-10-14 (`collision_narrowphase.c`,
+  keep_count<2 branch of the max-area selection). Parallel-edge extra contacts are
   gated by `contact_spread > 1e-6` with `parallel_alignment > 0.95` and
   1e-12 dedup (`collision_narrowphase.c:540`): any resolvable spread yields
   the 2nd contact, so small boxes no longer stay single-point (the old

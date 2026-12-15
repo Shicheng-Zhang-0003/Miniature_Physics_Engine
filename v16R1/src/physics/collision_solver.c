@@ -504,18 +504,31 @@ void collision_prepare_solver (struct physics_world *world, collision_data *sour
              * sweep loop does this every iteration; application must not
              * bypass). */
                 {
-                    float mus_a = m -> object_a ? m -> object_a -> friction_static : 0.0f;
-                    float mus_b = m -> object_b ? m -> object_b -> friction_static : 0.0f;
-                    float mu_cap = (mus_a < mus_b) ? mus_a : mus_b;
+                    /* Mirror the sweep's cone source: a stamped composite
+                     * contact uses the emission-resolved pair, unstamped
+                     * contacts the legacy body-level min. */
+                    float mu_cap;
+                    if (cp -> has_material) {
+                        mu_cap = cp -> mu_static;
+                    } else {
+                        float mus_a = m -> object_a ? m -> object_a -> friction_static : 0.0f;
+                        float mus_b = m -> object_b ? m -> object_b -> friction_static : 0.0f;
+                        mu_cap = (mus_a < mus_b) ? mus_a : mus_b;
+                    }
                     /* TRUTH: mirror the sweep's stick/slip select (static below
                  * thresh, kinetic above). Capping sliding restored friction
                  * at mu_s overestimates what the sweep allows (mu_k) and
                  * re-admits sideways energy through application. */
                     {
                         const mpe_config_t *mu_cfg = mpe_world_step_cfg (world);
-                        float mks_a = m -> object_a ? m -> object_a -> friction_kinetic : 0.0f;
-                        float mks_b = m -> object_b ? m -> object_b -> friction_kinetic : 0.0f;
-                        float mu_k = (mks_a < mks_b) ? mks_a : mks_b;
+                        float mu_k;
+                        if (cp -> has_material) {
+                            mu_k = cp -> mu_kinetic;
+                        } else {
+                            float mks_a = m -> object_a ? m -> object_a -> friction_kinetic : 0.0f;
+                            float mks_b = m -> object_b ? m -> object_b -> friction_kinetic : 0.0f;
+                            mu_k = (mks_a < mks_b) ? mks_a : mks_b;
+                        }
                         float sth = mu_cfg -> solver.static_friction_thresh;
                         if (!(sth > 0.0f) || !isfinite (sth))
                             sth = 0.02f;
@@ -788,9 +801,19 @@ float collision_resolve_iterative (collision_data *m, float dt, bool friction_on
              * Box2D sqrt(mu_a*mu_b). min<=sqrt, up to 42% lower grip (0.30
              * vs 0.52 for 0.9/0.3). Conservative and stable, consistently
              * applied here and in the snapshot path. Friction thresholds
-             * calibrated here cannot be compared to Box2D tables. */
-            float static_friction_coeff = fminf (m -> object_a -> friction_static, m -> object_b -> friction_static);
-            float kinetic_friction_coeff = fminf (m -> object_a -> friction_kinetic, m -> object_b -> friction_kinetic);
+             * calibrated here cannot be compared to Box2D tables.
+             * Per-part materials: a composite part-pair manifold carries
+             * the resolved combined values from emission (the touching
+             * part's pool materials, not the composite body's stamp);
+             * has_material=0 keeps the legacy body-level read. */
+            float static_friction_coeff, kinetic_friction_coeff;
+            if (cp -> has_material) {
+                static_friction_coeff = cp -> mu_static;
+                kinetic_friction_coeff = cp -> mu_kinetic;
+            } else {
+                static_friction_coeff = fminf (m -> object_a -> friction_static, m -> object_b -> friction_static);
+                kinetic_friction_coeff = fminf (m -> object_a -> friction_kinetic, m -> object_b -> friction_kinetic);
+            }
             if (static_friction_coeff < kinetic_friction_coeff) { static_friction_coeff = kinetic_friction_coeff; }
             float friction_coeff;
             if (cp -> snap_friction_mu >= 0.0f) { friction_coeff = cp -> snap_friction_mu; } else {
@@ -876,20 +899,30 @@ void collision_snapshot_friction_mu (collision_data *manifolds, int manifold_cou
     if (!(sth > 0.0f) || !isfinite (sth)) { sth = 0.02f; }
     for (int m = 0; m < manifold_count; m++) {
         collision_data *man = &manifolds [m];
-        float mus = (man -> object_a) ? man -> object_a -> friction_static : 0.0f;
-        float muk = (man -> object_a) ? man -> object_a -> friction_kinetic : 0.0f;
-        if (man -> object_b) {
-            if (man -> object_b -> friction_static < mus) { mus = man -> object_b -> friction_static; }
-            if (man -> object_b -> friction_kinetic < muk) { muk = man -> object_b -> friction_kinetic; }
-        }
-        if (!(mus >= 0.0f) || !isfinite (mus)) { mus = 0.0f; }
-        if (!(muk >= 0.0f) || !isfinite (muk)) { muk = 0.0f; }
-        if (mus < muk) { mus = muk; }
         for (int i = 0; i < man -> contact_count; i++) {
             contact_point_data *cp = &man -> contacts [i];
             if ((!man -> object_a) || (!man -> object_b)) {
                 cp -> snap_friction_mu = 0.0f;
                 continue;
+            }
+            /* Per-part materials: a stamped contact already carries the
+             * resolved combined pair (part pool for composite sides);
+             * unstamped contacts keep the body-level min, guarded exactly
+             * as before. */
+            float mus, muk;
+            if (cp -> has_material) {
+                mus = cp -> mu_static;
+                muk = cp -> mu_kinetic;
+            } else {
+                mus = (man -> object_a) ? man -> object_a -> friction_static : 0.0f;
+                muk = (man -> object_a) ? man -> object_a -> friction_kinetic : 0.0f;
+                if (man -> object_b) {
+                    if (man -> object_b -> friction_static < mus) { mus = man -> object_b -> friction_static; }
+                    if (man -> object_b -> friction_kinetic < muk) { muk = man -> object_b -> friction_kinetic; }
+                }
+                if (!(mus >= 0.0f) || !isfinite (mus)) { mus = 0.0f; }
+                if (!(muk >= 0.0f) || !isfinite (muk)) { muk = 0.0f; }
+                if (mus < muk) { mus = muk; }
             }
             /* Frame-independent slip: full relative point velocity minus
              * the normal component. Identical to the sweep's
@@ -926,7 +959,12 @@ void collision_apply_poisson_restitution (collision_data *manifolds, int manifol
         collision_data *man = &manifolds [m];
         for (int i = 0; i < man -> contact_count; i++) {
             contact_point_data *cp = &man -> contacts [i];
-            float e = fminf (man -> object_a -> restitution, man -> object_b -> restitution);
+            /* Per-part composite materials are resolved at emission into
+             * cp (see mpe_composite_stamp_materials); e is already the
+             * combined value. Plain pairs keep the legacy body-level min. */
+            float e = cp -> has_material
+                          ? cp -> e_restitution
+                          : fminf (man -> object_a -> restitution, man -> object_b -> restitution);
             if (e <= 0.0f) { continue; }
             /* Threshold is a speed (approach magnitude). Enforce negative
              * sign so a misconfigured +1.0 cannot make resting contacts

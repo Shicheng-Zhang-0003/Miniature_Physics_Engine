@@ -29,8 +29,8 @@ static mpe_param s_registry [] = {
     /* ============================================================
      * cat_world
      * ============================================================ */
-    {"world.gravity", "World Gravity", "Gravitational acceleration (m/s^2, negative = down)", p_float, cat_world,
-     &g_cfg.world.gravity, -9.81, -50.0, 0.0, false},
+    {"world.gravity", "World Gravity", "Gravitational acceleration (m/s^2, negative = down; default g_n = 9.80665, CGPM 1901/CODATA 2022 exact)", p_float, cat_world,
+     &g_cfg.world.gravity, -9.80665, -50.0, 0.0, false},
     {"world.drag", "Air Drag Coefficient",
      "VISCOUS retention base (truth: linear viscous c=-ln(drag), NOT quadratic aero; area/mass-independent; 1.0=truth "
         "vacuum, off)",

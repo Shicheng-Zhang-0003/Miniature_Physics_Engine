@@ -80,6 +80,21 @@ typedef struct {
      * on two parts can never share impulses across them. */
     uint8_t part_a;
     uint8_t part_b;
+    /* Per-contact resolved materials for composite parts. Manifold identity
+     * is remapped to the PARENT bodies at emission (the solver applies
+     * impulses to real bodies), so body-level reads would use the
+     * composite's stamped fields instead of the touching part's pool
+     * materials. The two composite emission sites (floor batch, part-pair
+     * iterate) therefore resolve each side — part pool for a composite
+     * side, the body's own fields otherwise — apply the solver's exact
+     * guards, and stamp the COMBINED min here. has_material = 0 (every
+     * zero-initialized contact and every plain-pair path) keeps the legacy
+     * body-level read bit-identical. Tail-appended: ABI offsets do not
+     * shift. */
+    float mu_static;
+    float mu_kinetic;
+    float e_restitution;
+    uint8_t has_material;
 } contact_point_data;
 /* ---- Anisotropic Coulomb cone --------------------------------------------
  *

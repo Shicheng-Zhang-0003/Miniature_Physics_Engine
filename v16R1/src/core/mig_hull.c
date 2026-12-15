@@ -556,10 +556,22 @@ mig_hull_err mig_hull_sat_hull_sphere (const mig_hull_point *verts, int vert_cou
  * raw cross of two ~1e200 edges overflows a double even though its
  * direction is exact — the WP2.5 hardening lesson, applied at the
  * face-normal site too). */
+/* Face-normal candidate axes for one mesh. u comes from `verts`/`faces`
+ * (that mesh's SAT-mandated family); the interval pair ALWAYS feeds the
+ * caller's (A, B) in that order, so mig_hull_sat_feed's axis convention
+ * ("axis = the direction B moves = from A toward B") holds for every
+ * candidate regardless of whose faces generated u. Feeding the u-mesh as
+ * the feed's A silently inverted the convention on B's face normals: for
+ * two parallel opposing face planes (an exact tie in real arithmetic)
+ * last-ulp rounding of the transformed vertices then decided the SIGN of
+ * the returned normal — measured as the mirrored pyr4-over-pyr4 MTD
+ * oracle flipping with the resting height (gravity-coupled through ~1e-5
+ * of rest-position rounding). */
 static void mig_hull_feed_faces (mig_hull_sat_state *st,
-                                 const mig_hull_point *verts, int nv,
+                                 const mig_hull_point *verts,
                                  const int *faces, int nf,
-                                 const mig_hull_point *other, int no) {
+                                 const mig_hull_point *mesh_a, int na,
+                                 const mig_hull_point *mesh_b, int nb) {
     for (int f = 0; f < nf && !st -> separated; f++) {
         const mig_hull_point *p = &verts [faces [3 * f + 0]];
         const mig_hull_point *q = &verts [faces [3 * f + 1]];
@@ -571,8 +583,8 @@ static void mig_hull_feed_faces (mig_hull_sat_state *st,
         double u [3];
         if (!mig_hull_cross_unit (e1, e2, u)) { continue; }
         double lo_a, hi_a, lo_b, hi_b;
-        mig_hull_support_range (verts, nv, u, &lo_a, &hi_a);
-        mig_hull_support_range (other, no, u, &lo_b, &hi_b);
+        mig_hull_support_range (mesh_a, na, u, &lo_a, &hi_a);
+        mig_hull_support_range (mesh_b, nb, u, &lo_b, &hi_b);
         mig_hull_sat_feed (st, u, lo_a, hi_a, lo_b, hi_b);
     }
 }
@@ -595,8 +607,8 @@ mig_hull_err mig_hull_sat_hull_hull (const mig_hull_point *va, int na,
      * every A-edge x B-edge cross; the FIRST minimum wins ties. Directed
      * edges of a triangle soup: 3 per face — duplicates are harmless
      * (they only re-test an axis that is already in the set). */
-    mig_hull_feed_faces (&st, va, na, fa, nfa, vb, nb);
-    mig_hull_feed_faces (&st, vb, nb, fb, nfb, va, na);
+    mig_hull_feed_faces (&st, va, fa, nfa, va, na, vb, nb);
+    mig_hull_feed_faces (&st, vb, fb, nfb, va, na, vb, nb);
     const int nea = 3 * nfa, neb = 3 * nfb;
     for (int i = 0; i < nea && !st.separated; i++) {
         const int i0 = fa [3 * (i / 3) + (i % 3)];

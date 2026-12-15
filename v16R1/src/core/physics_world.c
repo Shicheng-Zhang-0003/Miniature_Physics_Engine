@@ -1561,6 +1561,50 @@ static void mpe_composite_ghost_refresh (rigidbody *ghost, const rigidbody *pare
     ghost -> composite_part_count = 0;
     ghost -> part_base = 0;
     rigidbody_update_axes (ghost);
+} /* ---- Per-contact material resolution for composite parts -------------
+ * Manifold identity is remapped to the PARENT bodies at emission, so the
+ * solver's body-level reads would see the composite's stamped fields, not
+ * the touching part's pool materials (the ghost that ran narrowphase
+ * carried exactly those, and died at remap). Stamp the resolved COMBINED
+ * materials onto every contact of the part manifold, reproducing the
+ * solver's exact sequence on the substituted side values: guard each raw
+ * value (negative/non-finite -> 0), min across the two sides, floor static
+ * at kinetic. has_material=0 contacts (every plain pair, every
+ * zero-initialized contact) keep the legacy body-level read bit-identical.
+ * Anisotropy frames stay body-level by design: part pool entries carry
+ * scalar friction only (see mfs robot.c [COMPOSITE-PARITY]). */
+static float mpe_material_side_value (float part_value, float body_value) {
+    float v = part_value;
+    if (!(v >= 0.0f) || !isfinite (v)) { v = body_value; }
+    if (!(v >= 0.0f) || !isfinite (v)) { v = 0.0f; }
+    return v;
+} static void mpe_composite_stamp_materials (collision_data *manifold, const rigidbody *a,
+                                             const composite_part *pa, const rigidbody *b,
+                                             const composite_part *pb) {
+    if ((!manifold) || (manifold -> contact_count <= 0)) { return; }
+    float mus_a = mpe_material_side_value (pa ? pa -> friction_static : -1.0f,
+                                           (a) ? a -> friction_static : 0.0f);
+    float muk_a = mpe_material_side_value (pa ? pa -> friction_kinetic : -1.0f,
+                                           (a) ? a -> friction_kinetic : 0.0f);
+    float mus_b = mpe_material_side_value (pb ? pb -> friction_static : -1.0f,
+                                           (b) ? b -> friction_static : 0.0f);
+    float muk_b = mpe_material_side_value (pb ? pb -> friction_kinetic : -1.0f,
+                                           (b) ? b -> friction_kinetic : 0.0f);
+    float mus = fminf (mus_a, mus_b);
+    float muk = fminf (muk_a, muk_b);
+    if (mus < muk) { mus = muk; }
+    float e = fminf (mpe_material_side_value (pa ? pa -> restitution : -1.0f,
+                                              (a) ? a -> restitution : 0.0f),
+                     mpe_material_side_value (pb ? pb -> restitution : -1.0f,
+                                              (b) ? b -> restitution : 0.0f));
+    int count = (manifold -> contact_count <= MPE_MAX_MANIFOLD_CONTACTS) ? manifold -> contact_count
+                                                                        : MPE_MAX_MANIFOLD_CONTACTS;
+    for (int c = 0; c < count; c++) {
+        manifold -> contacts [c].mu_static = mus;
+        manifold -> contacts [c].mu_kinetic = muk;
+        manifold -> contacts [c].e_restitution = e;
+        manifold -> contacts [c].has_material = 1u;
+    }
 } /* MIG WP2 2.6: stage one floor manifold per touching composite part.
  * The existing static-plane primitive path runs against the same ghost
  * views as 2.4; the solver identity is remapped to the parent and every
@@ -1594,6 +1638,9 @@ static void mpe_composite_floor_detect (physics_world *world, rigidbody *rb, con
         part_floor.object_b = &world -> static_plane_body;
         uint8_t part_index = ((part -> part_index >= 0) && (part -> part_index <= 255))
                                  ? (uint8_t) part -> part_index : 0u;
+        /* Per-part materials: the plane side reads its own (config-fed)
+         * body fields, the composite side reads the touching part. */
+        mpe_composite_stamp_materials (&part_floor, rb, part, &world -> static_plane_body, NULL);
         float part_deepest = 0.0f;
         for (int c = 0; c < part_floor.contact_count; c++) {
             part_floor.contacts [c].part_a = part_index;
@@ -1654,6 +1701,7 @@ static bool mpe_composite_iterate (physics_world *world, rigidbody *a, rigidbody
     float margin = cfg -> solver.penetration_slop;
     if ((!(margin >= 0.0f)) || (!isfinite (margin))) { margin = 0.0f; }
     int part_index_a = 0, part_index_b = 0;
+    const composite_part *part_ptr_a = NULL, *part_ptr_b = NULL;
     for (int ia = 0; ia < a_count; ia++) {
         rigidbody *ghost_a = a;
         if (a_composite) {
@@ -1664,6 +1712,7 @@ static bool mpe_composite_iterate (physics_world *world, rigidbody *a, rigidbody
             mpe_composite_ghost_refresh (&s_composite_ghosts.a, a, part);
             ghost_a = &s_composite_ghosts.a;
             part_index_a = part -> part_index;
+            part_ptr_a = part;
         }
         for (int ib = 0; ib < b_count; ib++) {
             rigidbody *ghost_b = b;
@@ -1674,6 +1723,7 @@ static bool mpe_composite_iterate (physics_world *world, rigidbody *a, rigidbody
                 mpe_composite_ghost_refresh (&s_composite_ghosts.b, b, part);
                 ghost_b = &s_composite_ghosts.b;
                 part_index_b = part -> part_index;
+                part_ptr_b = part;
             }
             vector3 center_a, half_a, center_b, half_b;
             mpe_composite_world_aabb (ghost_a, &center_a, &half_a);
@@ -1691,7 +1741,11 @@ static bool mpe_composite_iterate (physics_world *world, rigidbody *a, rigidbody
             for (int c = 0; c < part_collision.contact_count; c++) {
                 part_collision.contacts [c].part_a = part_a_u8;
                 part_collision.contacts [c].part_b = part_b_u8;
-            } if (!emit (ctx, &part_collision)) { return true; }
+            }
+            /* Per-part materials for this part pair (NULL side = plain
+             * body: its own fields are already what the solver reads). */
+            mpe_composite_stamp_materials (&part_collision, a, part_ptr_a, b, part_ptr_b);
+            if (!emit (ctx, &part_collision)) { return true; }
         }
     } return true;
 } static void a3_clear_contact_parts (collision_data *out) {
@@ -1701,6 +1755,13 @@ static bool mpe_composite_iterate (physics_world *world, rigidbody *a, rigidbody
     for (int i = 0; i < count; i++) {
         out -> contacts [i].part_a = 0u;
         out -> contacts [i].part_b = 0u;
+        /* A plugin manifold must not inherit stale material stamps from
+         * reused scratch either; the composite iterate re-stamps after
+         * dispatch returns. */
+        out -> contacts [i].has_material = 0u;
+        out -> contacts [i].mu_static = 0.0f;
+        out -> contacts [i].mu_kinetic = 0.0f;
+        out -> contacts [i].e_restitution = 0.0f;
     }
 } /* The pre-composite dispatch body, unchanged: registry-first with the
  * builtin fallback and swapped-orientation handling. Composite iteration
