@@ -170,6 +170,17 @@ typedef struct {
     int composite_body;               /* -1 = child-body mode; >= 0 = composite body index */
     bool is_composite;                /* true when built as a single object_composite */
     vector3 wheel_local_pos [FTC_MAX_WHEELS]; /* wheel part local positions, assembly frame */
+    /* Composite wheel spin state (rad/s about each part's axle) and the
+     * idle-tire hysteresis mode. The composite body welds the wheels to the
+     * chassis, so there is no per-wheel rigid body for the engine to
+     * integrate: ftc_robot_drive_composite carries each wheel's spin DOF
+     * here with the same 1/2*m*r^2 axle inertia the child-body wheels have,
+     * fed through the same motor/observer/cut/slew pipeline. The idle-tire
+     * mode lives here because the child path persists it in the hub
+     * friction fields and there are no hub bodies to persist it in.
+     * Zero-init via memset; memcpy-safe like the rest of the struct. */
+    float composite_wheel_spin [FTC_MAX_WHEELS];
+    bool composite_idle_tires;
 } ftc_robot;
 /* MFS-STRAFE-A analytic constants (shared with drivetrain.c): slide
  * coefficient for roller-axle slip on tile (wheel-rubber kinetic class;

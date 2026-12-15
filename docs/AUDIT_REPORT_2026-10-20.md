@@ -152,8 +152,8 @@ mechanics solver or cross-platform release guarantee.
   separate 472-MGB forward-port were not checked because those repositories
   are outside the authorized working folder.
 
-Additional bounded items are maintained in [`KNOWN_LIMITATIONS.md`](../v15S/KNOWN_LIMITATIONS.md)
-and [`REMAINING_WORK.md`](../v15S/REMAINING_WORK.md).
+Additional bounded items are maintained in [`KNOWN_LIMITATIONS.md`](../v16R1/KNOWN_LIMITATIONS.md)
+and [`REMAINING_WORK.md`](../v16R1/REMAINING_WORK.md).
 
 ## Verification record
 
@@ -335,7 +335,7 @@ External math oracles (re-run)
   standard quadratic (a>0, c>0, D≥0 pre-guards) is exact.
 
 Multicore (see final verification record in
-[`MULTICORE.md`](../v15S/MULTICORE.md)):
+[`MULTICORE.md`](../v16R1/MULTICORE.md)):
 - MPE_THREADS=1/4/8 paranoia-determinism runs are md5-identical logs
   (1200-tick twin worlds, re-init, 10-run reference, concurrent-vs-
   serial: five PASS lines each). The twin keeps bitwise identical

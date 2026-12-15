@@ -397,8 +397,14 @@ void drivetrain_update (physics_world *world, ftc_robot *robot, float dt) {
     ftc_robot_update (world, robot, dt);
     /* MFS-STRAFE-A analytic lateral (mecanum only, contact-level, cone-
      * capped — see function header). Lands in the accumulators alongside
-     * motor torque, pre-integration, same tick. */
-    drivetrain_mecanum_analytic (world, robot, dt);
+     * motor torque, pre-integration, same tick.
+     * Composite robots skip it: their closure runs inside
+     * ftc_robot_drive_composite (robot.c) on the composite body + spin
+     * state; this loop keys on per-wheel bodies a composite does not have
+     * (wheel_bodies are -1 there by design). */
+    if (!robot -> is_composite) {
+        drivetrain_mecanum_analytic (world, robot, dt);
+    }
     /* Rolling resistance.
      *
      * A rigid-body contact solver is perfectly elastic, so a real wheel
@@ -413,8 +419,11 @@ void drivetrain_update (physics_world *world, ftc_robot *robot, float dt) {
      * (world.rolling_resistance_coeff, engine default 0.02 — verified
      * non-zero in mpe_config_schema.c; pneumatic-tyre-on-tile class).
      * Zero in the config means free roll and this block correctly no-ops;
-     * it does not substitute its own default. */
-    {
+     * it does not substitute its own default.
+     * Composite robots skip it: their rolling resistance loads the spin
+     * state inside ftc_robot_drive_composite (there are no wheel bodies
+     * here to torque). */
+    if (!robot -> is_composite) {
         const float c_rr = drive_cfg -> world.rolling_resistance_coeff;
         const int chassis_ok = ((robot -> chassis_body >= 0) && (robot -> chassis_body < world -> body_count));
         if (c_rr > 0.0f && chassis_ok) {
@@ -516,13 +525,23 @@ static void drivetrain_odometry_update (physics_world *world, ftc_robot *robot, 
         if (base_ppr > 0 && gear > 0.0f && isfinite (gear)) { counts_per_rev = (double) base_ppr * gear; }
     } const float quant_on = (counts_per_rev > 1.0 && dt > 0.0f) ? 1.0f : 0.0f;
     for (int i = 0; i < robot -> wheel_count && i < FTC_MAX_WHEELS; i++) {
-        const int wi = robot -> wheel_bodies [i];
-        if ((wi < 0) || (wi >= world -> body_count)) { continue; }
-        rigidbody *w = &world -> bodies [wi];
-        vector3 axle = w -> cached_axes [0];
-        if (vector3_length_squared (axle) < 0.0001f) {
-            axle = vector4_rotate_to_vector3 (w -> orientation, (vector3) {1.0f, 0.0f, 0.0f});
-        } const float omega = vector3_dot (w -> angular_velocity, axle);
+        /* Composite robots have no per-wheel bodies: the encoder sees the
+         * spin state carried by ftc_robot_drive_composite (same rad/s the
+         * child reads off its wheel body). Quantization below is shared. */
+        float omega;
+        if (robot -> is_composite) {
+            omega = robot -> composite_wheel_spin [i];
+            if (!isfinite (omega)) { omega = 0.0f; }
+        } else {
+            const int wi = robot -> wheel_bodies [i];
+            if ((wi < 0) || (wi >= world -> body_count)) { continue; }
+            rigidbody *w = &world -> bodies [wi];
+            vector3 axle = w -> cached_axes [0];
+            if (vector3_length_squared (axle) < 0.0001f) {
+                axle = vector4_rotate_to_vector3 (w -> orientation, (vector3) {1.0f, 0.0f, 0.0f});
+            }
+            omega = vector3_dot (w -> angular_velocity, axle);
+        }
         robot -> wheel_radians [i] += omega * dt;
         if (quant_on > 0.5f) {
             /* True angle -> integer counts -> quantized angle.

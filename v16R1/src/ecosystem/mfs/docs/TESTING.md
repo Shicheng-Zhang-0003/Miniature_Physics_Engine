@@ -113,7 +113,7 @@ is forced to `disabled` (no `/dev/input/js0` probing on headless boxes).
 trees, auto-detecting the engine (`$MFS_ENGINE_SRC`, else sibling
 `../475-MPE/v16R1/src`, else fail-fast with the fix). From a bare 461-MFS
 checkout: `./build_tests.sh [--build-only]` and `make && make test` both
-work (suite runs 17/17, outputs under `461-MFS/temp/`). The engine-tree
+work (full unified suite, outputs under `461-MFS/temp/`). The engine-tree
 invocation above remains canonical for CI/release.
 
 ## Sanitizers

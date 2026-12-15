@@ -41,24 +41,26 @@ editor model expansion.
   consumption (7.0b), CAD void tool (7.0c), scene/spec persistence (7.0d),
   and quality lifts (7.0e: hull ring pieces, part cap 16→64).
 
-## Verification snapshot (2026-11-29, CAD expansion Phases 0–3)
+## Verification snapshot (2026-12-14, MFS composite parity + docs pass)
 
-- Quick profile: 131/131 checks green, 2 informational, 0 blocking.
-- Physics profile: 178/178 checks green, 0 blocking.
-- Canonical C suite: 117 total, 115/115 blocking green, 2 diag-informational.
-- Full profile: 407 checks / 405 passed / 2 xfailed / 30 informational /
-  0 blocking failures.
-- New gates: `cad_hardening`, `cad_phase1`, `cad_phase2`, `cad_phase3`,
-  plus the 32 `audit_*` physics-correctness regressions (all PASS), including
-  the opt-in policies, hull persistence, n-gonal rings, terminal parity,
-  exact-cylinder/rotation-CCD gates, anisotropy cache fields, pool grain
-  planning, buckling-guard retirement, and observer-alpha scaling.
+- Quick profile: 134/134 checks green, 2 informational, 0 blocking.
+- Canonical C suite: 120 total, 118/118 blocking green, 2 diag-informational.
+- MFS: 38-gate suite, gated pass=5 fail=0, 12 info-diags; the MIG composite
+  robot was rebuilt for parity with the body-based twin (was +113%/+47%
+  straight/pivot over-delivery; now +0.8%/+4.1% with bounded strafe and
+  half-forward residuals — see `v16R1/src/ecosystem/mfs/docs/KNOWN_FAILURES.md`
+  → `[COMPOSITE-PARITY]`).
+- Last full-profile record (2026-12-07): 413 checks / 411 passed / 2 xfailed /
+  30 informational / 0 blocking failures; MGB 44/0; tui-smoke PASS.
+- Earlier gates in place: `cad_hardening`, `cad_phase1`, `cad_phase2`,
+  `cad_phase3`, plus the 32 `audit_*` physics-correctness regressions (all
+  PASS), including the opt-in policies, hull persistence, n-gonal rings,
+  terminal parity, exact-cylinder/rotation-CCD gates, anisotropy cache
+  fields, pool grain planning, buckling-guard retirement, and observer-alpha
+  scaling.
 - Builds: `make -B build_suite` and `make -j4` clean.
-- MFS: 38-gate suite, gated pass=5 fail=0, 12 info-diags.
-- MGB: PASS 44 FAIL 0.
 - Determinism: `{gcc, clang} × {-O0, -O2} × MPE_THREADS=1/4/8` CI matrix,
   one 12-island hash (`82eb2bde`).
-- TUI smoke: PASS (tag baseline).
 - `make everything` audit: not run in this slice.
 
 ## Foundation inherited from v15S

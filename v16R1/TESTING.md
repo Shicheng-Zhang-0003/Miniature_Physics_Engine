@@ -169,7 +169,7 @@ green on the Q-filter.
 The script runs with errexit scoped off around the suite so a failure still
 produces its full summary (`FTC RESULT: gated pass=.. fail=..`).
 
-See [`v16R1/src/ecosystem/mfs/README.md`](v16R1/src/ecosystem/mfs/README.md)
+See [`v16R1/src/ecosystem/mfs/readme.md`](src/ecosystem/mfs/readme.md)
 and [`docs/FTC.md`](FTC.md).
 
 ---

@@ -1,7 +1,7 @@
 # Known Limitations
 
 See [`v16R1/KNOWN_LIMITATIONS.md`](../v16R1/KNOWN_LIMITATIONS.md) for the
-complete, honest list. Headlines:
+complete list — measured, tracked, labeled. Headlines:
 
 - **Warm start:** cold by default (stable across all regimes). Damped
   warm-start and compression-only seeding are opt-in experiments — faster
@@ -20,9 +20,12 @@ complete, honest list. Headlines:
   solver sweeps across independent islands use `MPE_THREADS`; shared-body
   contact preparation and joint solving remain serial. MSVC `/fp:strict`
   determinism is unproven.
-- **GUI vs headless step paths:** separate frame drivers (accumulator vs
-  direct dt). Bitwise identical on passive towers; driven robots differ
-  ~2.7% via motor-observer feedback (expected, not a path bug).
+- **GUI vs headless step drivers:** one physics pipeline, `physics_world_step()`.
+  The GUI frame callback is a thin fixed-timestep accumulator over it (the
+  duplicate GUI stage sequence was removed 2026-10-23; the single-driver
+  invariant is pinned by `tools/tests/test_step_driver_contract.py`).
+  Headless callers step `physics_world_step()` directly. Identical tick
+  sequences produce identical state in both modes.
 - **Jointed air-spin limit cycle:** free-spinning jointed wheels contain a
   residual limit cycle, contained by bearing damping (c=1e-6) + diode+slew.
   Documented frontier.

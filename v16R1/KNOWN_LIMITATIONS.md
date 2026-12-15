@@ -1,9 +1,8 @@
 # MPE Known Limitations — v16R1
 
-> The honest, complete list of what MPE does **not** do, what is unsupported,
-> and what is a documented frontier. Every item here is measured, not
-> assumed. Nothing in this list is a hidden bug; all are known, tracked, and
-> labeled. Current verification baseline (2026-12-07): canonical C suite 120
+> What MPE does **not** do, what is unsupported, and what is a documented
+> frontier. Every item here is measured, tracked, and labeled. Current
+> verification baseline (2026-12-07): canonical C suite 120
 > total (118 blocking + 2 diag-informational), quick profile 134/134 checks
 > green, full profile 413 checks / 411 passed / 2 xfailed / 30 informational /
 > 0 blocking; `audit_*`, MIG, CAD, scene, sanitizer, MFS, TUI, and engine
@@ -120,10 +119,13 @@ parallelism remains future work.
 
 - **GUI vs headless frame drivers:** the GUI still accumulates wall time
   (with an anti-spiral clamp) while headless callers pass dt directly, but
-  both now call the same `physics_world_step()`. Bitwise identical on passive
-  towers; driven robots differ ~2.7% via motor-observer feedback (expected,
-  not a path bug). The former duplicate GUI stage sequence was removed
-  2026-10-23.
+  both now call the same `physics_world_step()`. The duplicate GUI stage
+  sequence was removed 2026-10-23 and the single-driver invariant is pinned
+  by `tools/tests/test_step_driver_contract.py` (structural checks plus a
+  600-tick GUI-vs-canonical twin hash at close time). Identical tick
+  sequences are bitwise identical in both modes; the old ~2.7% driven-robot
+  observer divergence belonged to the deleted duplicate pipeline and no
+  longer applies.
 - **Scene format:** v201 saves bodies (stable IDs, sleep state, damping)
   plus springs + revolute/fixed/distance/prismatic/rope joints and a
   dedicated composite-part-slice section (MIG WP3), with CRC32 integrity

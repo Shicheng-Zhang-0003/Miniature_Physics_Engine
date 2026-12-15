@@ -285,7 +285,8 @@ verdict green, F11 robustness green in-engine and headless
 >
 > `test_f11_torture` is an extreme-parameter torture case; it is not part of
 > the canonical `f11_torture` suite case, which is green. P1 known limitations are documented in
-[`release_notes_v15R3.md`](../release_notes_v15R3.md) and
+`release_notes_v15R3.md` (removed from the tree; recover with
+`git show 7f06d5e:release_notes_v15R3.md`) and
 [`how_to_use.md`](how_to_use.md) (joint creation UI +
 persistence scope, SIMD/multithreading). Tree frozen (`a3_release_freeze = 1`):
 correctness, stability, validation, documentation, and hygiene changes only.

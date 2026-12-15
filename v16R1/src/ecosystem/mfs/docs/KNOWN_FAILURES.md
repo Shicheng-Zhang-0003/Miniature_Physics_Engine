@@ -2151,3 +2151,62 @@ defects survived, all fixed same-day:
 pass=5 fail=0, info-diags 12; sanitizers clean. Yaw re-baselines quoted
 above are from the same log.
 
+## [COMPOSITE-PARITY] The MIG composite robot over-delivered drive force by up to +113% (FIXED 2026-12-14)
+
+- **Was:** the WP5 composite robot (`mfs_robot_build_composite` +
+  `ftc_robot_drive_composite`) and the body-based twin disagreed
+  catastrophically on identical commands: straight +113%, pivot +47%
+  displacement over the probe window. The composite path could not serve
+  as a physics reference at all; every number it produced was inflated.
+- **Root causes (four, compounding, all in
+  `modules/ftc/submodules/robot.c`):**
+  1. **Mis-authored wheel parts.** Wheel parts were authored with a
+     45°-yawed disc orientation `{hsq,0,hsq,0}` while the revolute axles
+     run along assembly X, and authored in assembly-local coordinates that
+     `add_composite` then rebases to the COM — burying the COM at the
+     origin and offsetting every downstream quantity read back from the
+     engine. Wheels are now identity-oriented discs authored in world
+     coordinates; wheel offsets are read back from the engine's
+     COM-relative `composite_parts[].local_position` pool (single source
+     of truth, no second copy of the geometry).
+  2. **Motors were zeroed.** The composite builder never applied motor
+     presets, so the drive tick commanded torque into zero-capability
+     motors. `motor_preset_apply()` now runs in the builder.
+  3. **Contact solver reads body-level friction.** Composite contacts
+     take `min(a.body.friction, b.body.friction)` at the solver
+     (`collision_solver.c:792`), not the per-part pool values. The
+     composite body carried the default 0.4/0.3 against tire 0.9/0.7,
+     so the robot crawled regardless of drive correctness. Builder now
+     stamps the tire pair on the composite body (per-part pool kept in
+     sync for per-part consumers).
+  4. **Drive bypassed the traction pipeline.** The old tick pushed a
+     bare torque/r impulse at the contact patch with no spin state, no
+     observer, no traction cut, no slew — force with no physics behind
+     it. The tick is now the child's exact per-wheel pipeline on an
+     explicit spin state `composite_wheel_spin[]` (axle inertia
+     `½·m·r² = 2.5e-4 kg·m²`): idle-tire hysteresis → `motor_observe` →
+     traction cut (slam 4.0 / recover 2.0, 20-tick probe) →
+     `motor_update`/`motor_update_load` → chiral yaw correction ×
+     `yaw_gov` → 0.6 N·m/tick slew → free-speed diode → idle brake →
+     floor-budget brake cap → mecanum impulse closure at the contact
+     patch with `m_eff = 1/(1/m_share + r²·invI_spin)` → patch force
+     reacts on the spin state → spin integrates with rolling resistance.
+- **Tried and rejected:** a proj² variant of the impulse closure
+  (`m_eff` with the projected lever arm squared) measured **+107%
+  over-delivery** against the child twin — rejected; the child's exact
+  `m_eff` formula is kept (documented at the call site).
+- **Residual parity (A/B probe, 2026-12-14, composite vs body twin,
+  same `drivetrain_update`):** straight +0.8%, pivot +4.1%,
+  strafe −6.5%, half-forward −24.5%. The half-forward gap is a launch
+  transient (bounded, decays over the window) and is documented in the
+  tick header comment. `composite_ab`, `composite_odometry`,
+  `composite_build`, `composite_toggle` all PASS.
+- **Not fixed here (engine-level, tracked):** composite contacts read
+  body-level friction — per-part tire friction on a composite body is
+  not expressible to the solver until the solver consumes part-pool
+  materials. The builder pins body-level fields to the tire values,
+  which is correct for a uniform-tire robot and would need revisiting
+  for mixed-tread composites.
+- **Verification:** MFS unified suite 38/38 (gated 5/0, 12 info-diags);
+  engine quick profile 134/134, 0 blocking (2026-12-14). The standalone
+  461-MFS mirror was rebuilt and re-run after the sync (same counts).
