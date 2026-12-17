@@ -364,6 +364,7 @@ const terminal_command terminal_commands [] = {
         {"mig", true, cmd_mig, "mig load|save|show|list", "MIG object spec authoring (WP4 4.2)"},
         {"diag", false, cmd_diag, "diag [tail N|sources|on|off|clear|status]", "engine self-report: every error source"},
         {"eco", true, cmd_eco, "eco attach|detach|command", "drive ecosystem bundles"},
+        {"potatoworld", true, cmd_potatoworld, "potatoworld [enter|exit|status|help|...]", "PotatoWorld voxel view (auto-loads)"},
         {"ftc", true, cmd_ftc, "ftc spawn [x y z]|telemetry", "spawn/inspect the robot (F310 drives)"},
 };
 const size_t terminal_command_count = sizeof (terminal_commands) / sizeof (terminal_commands [0]);

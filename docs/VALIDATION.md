@@ -1,10 +1,11 @@
 # MPE External Validation
 
-> Current head note (2026-12-14): core verification remains green (quick
-> 134/134 checks, canonical suite 120 total = 118 blocking + 2
-> diag-informational, MFS 38/38 with 5 gated pass and 12 info-diags).
-> Last full-profile record (2026-12-07): 413 checks / 411 passed / 2 xfailed
-> / 30 informational / 0 blocking failures, MGB 44/0, tui-smoke and
+> Current head note (2026-12-17): core verification remains green (quick
+> 137/137 checks incl. the PotatoWorld gate, canonical suite 120 total =
+> 118 blocking + 2 diag-informational, MFS 38/38 with 5 gated pass and
+> 12 info-diags).
+> Last full-profile record (2026-12-17): 416 checks / 414 passed / 2 xfailed
+> / 32 informational / 0 blocking failures, MGB 44/0, tui-smoke and
 > `tui-shell-contract` PASS. Determinism CI covers
 > `{gcc, clang} × {-O0, -O2} × MPE_THREADS=1/4/8`. This document is the
 > external-reference validation ledger;

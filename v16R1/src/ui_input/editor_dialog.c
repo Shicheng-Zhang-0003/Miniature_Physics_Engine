@@ -154,6 +154,7 @@ void editor_reset (void) {
     main_inputs.menu_4_pressed = false;
     main_inputs.menu_5_pressed = false;
     main_inputs.menu_6_pressed = false;
+    main_inputs.menu_7_pressed = false;
     main_inputs.up_arrow_pressed = false;
     main_inputs.down_arrow_pressed = false;
     main_inputs.enter_key_pressed = false;

@@ -797,6 +797,37 @@ class Runner:
             return False
         return result.status == "PASS" and not sanitizer_error
 
+    def potatoworld(self) -> bool:
+        """PotatoWorld voxel ecosystem: core + loader headless tests.
+
+        Runs the bundle's own `make test` (97+ core checks, 159 loader
+        checks). This gate exists because the ecosystem hooks into the
+        primary world tick — before this wiring, a green quick/full run
+        said nothing about PotatoWorld at all, which is how the
+        invisible-walls regression (voxel collision live while the
+        first-person view was inactive) shipped unnoticed. The core
+        binary also carries the view-inactive regression case."""
+        print("\n--- PotatoWorld voxel ecosystem tests ---")
+        result, output = self.command(
+            "potatoworld-tests", "potatoworld",
+            [MAKE_CMD, "-C", "ecosystem/potatoworld", "test"],
+            cwd=SRC_DIR, timeout=900)
+        okay = result.status == "PASS"
+        for label, pattern in (
+            ("potatoworld-core", r"potatoworld core test: (\d+) checks, 0 failure\(s\)"),
+            ("potatoworld-loader", r"potatoworld loader test: (\d+) checks, 0 failure\(s\)"),
+        ):
+            match = re.search(pattern, output)
+            if not match:
+                self.add(f"{label}-summary-contract", "potatoworld", "FAIL", kind="contract",
+                         return_code=None, log=result.log,
+                         detail=f"{label} suite did not report a clean summary")
+                okay = False
+            else:
+                self.add(label, "potatoworld", "PASS", severity="info", log=result.log,
+                         detail=f"{match.group(1)} checks green")
+        return okay
+
     def tui(self, *, sanitizer: bool = False) -> bool:
         if IS_WINDOWS and sanitizer:
             self.add("asan-ubsan-tui-smoke", "sanitizers", "SKIP", kind="phase", detail="ASan/UBSan not supported on Windows; skipped")
@@ -897,6 +928,9 @@ class Runner:
             return False
         stage_ok = self.core_suite(entries)
         okay = stage_ok and okay
+        if self.profile in {"quick", "full"} and not self.test_filter:
+            stage_ok = self.potatoworld()
+            okay = stage_ok and okay
         if self.profile in {"physics", "full"} and not self.test_filter:
             stage_ok = self.build_and_run_targets(legacy, "legacy")
             okay = stage_ok and okay
@@ -1012,7 +1046,7 @@ def list_tests() -> int:
     print("\nParanoia suite:")
     for name in paranoia:
         print(f"  {name}")
-    print("\nAdditional full-profile checks: ASan/UBSan, MFS, TUI snapshots, GTK engine build")
+    print("\nAdditional full-profile checks: ASan/UBSan, MFS, PotatoWorld (also in quick), TUI snapshots, GTK engine build")
     return 0
 
 

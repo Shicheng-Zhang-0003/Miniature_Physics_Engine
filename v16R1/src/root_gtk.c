@@ -3,6 +3,8 @@
 #include "mpe_engine.h"
 #include "core/long_run_validation.h"
 #include "core/mpe_diag.h"
+#include "core/mpe_loader.h"
+#include "ecosystem/mpe_ecosystem.h"
 #include "ui_input/mouse_lock.h"
 camera main_camera_fov;
 input_status main_inputs;
@@ -46,6 +48,54 @@ static gboolean on_rendered (GtkGLArea *gl_area_widget, GdkGLContext *gl_context
     render_scene_current (w, h);
     return TRUE;
 } /* GTK4: use input_control.c full handlers directly. */
+/* PotatoWorld auto-load: bring the voxel ecosystem up at startup so the
+ * user can drop straight into Minecraft-style first-person play with
+ * `potatoworld enter` (debug terminal: 0 = debug mode, 1 = terminal).
+ * Must run AFTER physics_world_init() (which detaches live modules during
+ * its cleanup) and after config/camera init. Failure is non-fatal: the
+ * sandbox engine runs normally and the terminal command can retry.
+ * MPE_NO_POTATOWORLD=1 opts out. Paths are CWD-relative + jailed to
+ * ecosystem/ by the loader, so the engine must run from v16R1/src. */
+static void mpe_autoload_potatoworld (void) {
+    if (getenv ("MPE_NO_POTATOWORLD")) {
+        printf ("[potatoworld] auto-load disabled (MPE_NO_POTATOWORLD)\n");
+        fflush (stdout);
+        return;
+    }
+    char err [512] = {0};
+    int rc = mpe_loader_load ("ecosystem/potatoworld/potatoworld_ecosystem.so", err, sizeof (err));
+    if (rc != 0) {
+        fprintf (stderr, "[potatoworld] WARNING: auto-load failed (rc=%d)%s%s\n",
+                 rc, err [0] ? ": " : "", err [0] ? err : "");
+        fprintf (stderr, "[potatoworld] build it with `make potatoworld_ecosystem.so` and "
+                         "run the engine from v16R1/src, or load it by hand in the debug "
+                         "terminal: mod load ecosystem/potatoworld/potatoworld_ecosystem.so\n");
+        return;
+    }
+    if (mpe_ecosystem_attach (physics_world_get_primary (), "potatoworld") != 0) {
+        fprintf (stderr, "[potatoworld] WARNING: bundle loaded but attach failed; "
+                         "try in the debug terminal: eco attach potatoworld\n");
+        return;
+    }
+    printf ("[potatoworld] loaded + attached (voxel world ready)\n");
+    printf ("[potatoworld] to play: press 0 (debug mode), 1 (terminal), then "
+            "`potatoworld enter` — click the viewport to lock the mouse\n");
+    fflush (stdout);
+    /* MPE_POTATOWORLD_ENTER=1: drop straight into the first-person view at
+     * startup (showcase/testing; normal play uses `potatoworld enter`). */
+    if (getenv ("MPE_POTATOWORLD_ENTER")) {
+        physics_world *w = physics_world_get_primary ();
+        const mpe_ecosystem_desc_t *d = mpe_ecosystem_find ("potatoworld");
+        void *st = d ? mpe_ecosystem_state (w, "potatoworld") : NULL;
+        char *enter_argv [] = {(char *) "enter"};
+        if (d && d -> command && st && d -> command (st, 1, enter_argv) == 0) {
+            printf ("[potatoworld] MPE_POTATOWORLD_ENTER: first-person view active\n");
+        } else {
+            fprintf (stderr, "[potatoworld] WARNING: MPE_POTATOWORLD_ENTER set but enter failed\n");
+        }
+        fflush (stdout);
+    }
+}
 static void app_activate (GApplication *app, gpointer user_data) {
     (void) user_data;
     setvbuf (stdout, NULL, _IONBF, 0);
@@ -84,6 +134,7 @@ static void app_activate (GApplication *app, gpointer user_data) {
     physics_world_init (physics_world_get_primary ());
     initialize_camera (&main_camera_fov, (vector3) {0.0f, 20.0f, 50.0f});
     initialize_input (&main_inputs);
+    mpe_autoload_potatoworld ();
     GtkWidget *main_window = gtk_application_window_new (GTK_APPLICATION (app));
     {
         /* Window title derives from the version macro (never a stale

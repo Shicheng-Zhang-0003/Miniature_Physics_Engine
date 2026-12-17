@@ -46,6 +46,9 @@ void initialize_input (input_status *s) {
     s -> menu_4_pressed = false;
     s -> menu_5_pressed = false;
     s -> menu_6_pressed = false;
+    s -> menu_7_pressed = false;
+    s -> ecosystem_keybinds_active = false;
+    s -> ecosystem_digit_pressed = 0;
     s -> cad_menu_level = 0;
     s -> spawner_menu_level = 0;
     s -> velocity_menu_level = 0;
@@ -94,6 +97,52 @@ gboolean on_keypress (GtkEventControllerKey *w, guint keyval, guint keycode, Gdk
     /* While the CAD window is open its 7/8/9 pages own those digits —
      * the spawner/velocity/scene menus must not also fire. */
     const int cad_ctx = cad_window_active ();
+    /* Ecosystem keybind mode (Scene Menu 9 -> option 7): the loaded module
+     * ecosystem owns the keyboard. Engine-only keys stop arming latches so
+     * they cannot fight the ecosystem — its hotbar digits 1-8 sat behind
+     * the engine's 0-9 menu keys (0 debug, 1 terminal, 2 CAD, 5 module
+     * menu, 6 config, 7 velocity, 8 spawner). Digits 1-8 are delivered on
+     * ecosystem_digit_pressed (consumed by the ecosystem view tick); 9
+     * stays reserved in BOTH modes because it opens the scene menu, which
+     * is how this mode is switched back off. With the scene menu open,
+     * digits 1-7 drive the menu and 8 is swallowed. Modal states that
+     * already own the keyboard (CAD window/menus, config menus) are
+     * exempt and keep their behaviour in either mode. Movement keys
+     * (WASD/Space/Shift/Esc) still latch — both binding sets share them.
+     * Releases are never gated (on_key_released), so no latch can stick. */
+    if (st -> ecosystem_keybinds_active && !cad_ctx && st -> cad_menu_level == 0 &&
+        !config_menu_is_open () && !module_config_menu_is_open ()) {
+        const bool menu_open = st -> is_menu_open;
+        const bool is_digit = (keyval >= GDK_KEY_1 && keyval <= GDK_KEY_8);
+        const bool is_kp_digit = (keyval >= GDK_KEY_KP_1 && keyval <= GDK_KEY_KP_8);
+        if (!menu_open && (is_digit || is_kp_digit)) {
+            st -> ecosystem_digit_pressed =
+                is_digit ? (int) (keyval - GDK_KEY_1) + 1 : (int) (keyval - GDK_KEY_KP_1) + 1;
+            return FALSE;
+        }
+        const bool engine_only =
+            keyval == GDK_KEY_0 || keyval == GDK_KEY_KP_0 || keyval == GDK_KEY_KP_9 ||
+            keyval == GDK_KEY_F5 || keyval == GDK_KEY_F6 || keyval == GDK_KEY_F7 ||
+            keyval == GDK_KEY_F8 || keyval == GDK_KEY_F9 || keyval == GDK_KEY_F10 ||
+            keyval == GDK_KEY_F11 ||
+            keyval == GDK_KEY_e || keyval == GDK_KEY_E || keyval == GDK_KEY_f || keyval == GDK_KEY_F ||
+            keyval == GDK_KEY_r || keyval == GDK_KEY_R ||
+            keyval == GDK_KEY_g || keyval == GDK_KEY_G || keyval == GDK_KEY_v || keyval == GDK_KEY_V ||
+            keyval == GDK_KEY_b || keyval == GDK_KEY_B || keyval == GDK_KEY_n || keyval == GDK_KEY_N ||
+            keyval == GDK_KEY_c || keyval == GDK_KEY_C || keyval == GDK_KEY_m || keyval == GDK_KEY_M ||
+            keyval == GDK_KEY_p || keyval == GDK_KEY_P || keyval == GDK_KEY_o || keyval == GDK_KEY_O ||
+            keyval == GDK_KEY_t || keyval == GDK_KEY_T ||
+            keyval == GDK_KEY_i || keyval == GDK_KEY_I || keyval == GDK_KEY_j || keyval == GDK_KEY_J ||
+            keyval == GDK_KEY_k || keyval == GDK_KEY_K || keyval == GDK_KEY_l || keyval == GDK_KEY_L ||
+            keyval == GDK_KEY_comma || keyval == GDK_KEY_less ||
+            keyval == GDK_KEY_period || keyval == GDK_KEY_greater ||
+            keyval == GDK_KEY_Up || keyval == GDK_KEY_Down ||
+            keyval == GDK_KEY_Return || keyval == GDK_KEY_KP_Enter;
+        if (engine_only) { return FALSE; }
+        if (menu_open && keyval == GDK_KEY_8) { return FALSE; }
+        /* Scene-menu digits 1-7 (menu open) and 9 (either state) fall
+         * through to their existing blocks below. */
+    }
     if (keyval == GDK_KEY_w || keyval == GDK_KEY_W)
         st -> w_key_pressed = true;
     if (keyval == GDK_KEY_a || keyval == GDK_KEY_A)
@@ -173,7 +222,8 @@ gboolean on_keypress (GtkEventControllerKey *w, guint keyval, guint keycode, Gdk
         else
         st -> spawner_menu_level = 1;
     }
-    if ((keyval == GDK_KEY_7) && !config_menu_is_open () && !cad_ctx && st -> cad_menu_level == 0) {
+    if ((keyval == GDK_KEY_7) && !config_menu_is_open () && !cad_ctx && st -> cad_menu_level == 0 &&
+        !st -> is_menu_open) {
         st -> is_menu_open = false;
         st -> spawner_menu_level = 0;
         st -> object_menu_level = 0;
@@ -246,6 +296,8 @@ gboolean on_keypress (GtkEventControllerKey *w, guint keyval, guint keycode, Gdk
             st -> menu_5_pressed = true;
         if (keyval == GDK_KEY_6)
             st -> menu_6_pressed = true;
+        if (keyval == GDK_KEY_7)
+            st -> menu_7_pressed = true;
     }
     if (config_menu_is_open () && !module_config_menu_is_open ()) {
         if (keyval == GDK_KEY_0)

@@ -11,6 +11,7 @@
 #include "ui_input/ftc_view.h"
 #include "ui_input/ftc_traj.h"
 #include "render/trail.h" /* SANDBOX S3: selected-object trail sampling */
+#include "ecosystem/mpe_ecosystem.h"
 #include <gtk/gtk.h>
 #include <stdbool.h>
 #include <stdlib.h>
@@ -81,8 +82,12 @@ gboolean physics_step_increment (gpointer user_data_pointer) {
      * The Wayland lock suppresses GTK motion events, so this must not wait
      * for on_mouse_movements(). */
     input_control_poll_locked_mouse ();
-    /* Camera + character */
-    simulation_camera_tick (frame_delta_time);
+    /* Camera + character. An attached ecosystem may own the first-person
+     * camera (PotatoWorld); its view hook then drives movement/collision and
+     * the sandbox camera tick must not also integrate the camera this frame. */
+    if (!mpe_ecosystem_view_tick (physics_world_get_primary (), frame_delta_time)) {
+        simulation_camera_tick (frame_delta_time);
+    }
     /* Input dispatch (mouse/keyboard bindings, menus, spawn) */
     /* NOTE: input dispatch still inline for now — extract in next pass */
     simulation_input_dispatch (parent_window);

@@ -190,5 +190,6 @@ int mig_spec_store_add (const char *name, const mig_spec *spec);
 void cmd_diag (int argc, char **argv);
 void cmd_modinfo (int argc, char **argv);
 void cmd_eco (int argc, char **argv);
+void cmd_potatoworld (int argc, char **argv);
 void cmd_ftc (int argc, char **argv);
 #endif /* term_priv_h */

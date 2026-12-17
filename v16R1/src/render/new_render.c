@@ -4,6 +4,7 @@
 #include <epoxy/gl_generated.h>
 #include "../core/physics_world.h"
 #include "../core/rigidbody.h"
+#include "../ecosystem/mpe_ecosystem.h"
 #include "../config/mpe_config.h"
 #include "../config/mpe_constants.h"
 #include "../physics/broadphase.h"
@@ -420,6 +421,20 @@ void render_scene_current (int widget_width, int widget_height) {
             traj_line_update (&main_traj, tpts, tn);
             traj_line_render (&main_traj, utility_shader_program, view_matrix, projection_matrix);
         }
+    }
+    /* Optional ecosystem 3D pass (PotatoWorld voxel terrain). Additive
+     * interface: no-op when no attached bundle exports view hooks. The
+     * matrices are the same column-major GL upload buffers used above. */
+    {
+        const float camera_position [3] = {
+            main_camera_fov.position.x, main_camera_fov.position.y, main_camera_fov.position.z
+        };
+        const float camera_forward [3] = {
+            main_camera_fov.forward_vector.x, main_camera_fov.forward_vector.y,
+            main_camera_fov.forward_vector.z
+        };
+        mpe_ecosystem_render (physics_world_get_primary (), projection_matrix_flat_array,
+                              view_matrix_flat_array, camera_position, camera_forward);
     }
     /* Frustum culling: extract the six inward-facing planes from the
      * column-major view-projection matrix (Gribb/Hartmann) and skip

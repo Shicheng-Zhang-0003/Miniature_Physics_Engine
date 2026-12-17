@@ -15,6 +15,7 @@ struct attached_eco {
     mpe_ecosystem_desc_t *desc;
     void *state;
     const void *world; /* per-world attachment (was process-global) */
+    const mpe_ecosystem_view_hooks_t *view; /* optional additive symbol */
 };
 /* FIX-AUDIT-DESPOT snapshot-ABA protocol (read before touching this table).
  * s_attached[].desc aliases an interior s_ecosystems[] slot, so slot reuse
@@ -136,6 +137,11 @@ const mpe_ecosystem_desc_t *mpe_ecosystem_at (int i) {
 int mpe_ecosystem_attach (mpe_world_t *world, const char *eco_name) {
     if (!world || !eco_name)
         return -1;
+    /* Optional additive interface: old bundles do not export it. Resolve
+     * before taking the ecosystem lock (loader lock order is loader ->
+     * registry; the loader must never wait on us). */
+    const mpe_ecosystem_view_hooks_t *view_hooks =
+        (const mpe_ecosystem_view_hooks_t *) mpe_loader_symbol (eco_name, "mpe_ecosystem_view_hooks");
     pthread_mutex_lock (&s_eco_lock);
     int rc = -1;
     for (int i = 0; i < 8; i++) {
@@ -161,6 +167,7 @@ int mpe_ecosystem_attach (mpe_world_t *world, const char *eco_name) {
             } s_attached [i].desc = (mpe_ecosystem_desc_t *) found;
             s_attached [i].world = (const void *) world;
             s_attached [i].state = 0;
+            s_attached [i].view = view_hooks;
             mpe_ecosystem_desc_t *d = s_attached [i].desc;
             pthread_mutex_unlock (&s_eco_lock);
             if (d -> attach) {
@@ -181,6 +188,7 @@ int mpe_ecosystem_attach (mpe_world_t *world, const char *eco_name) {
                     s_attached [i].desc = 0;
                     s_attached [i].state = 0;
                     s_attached [i].world = 0;
+                    s_attached [i].view = 0;
                     pthread_mutex_unlock (&s_eco_lock);
                     return -1;
                 } s_attached [i].state = st;
@@ -207,6 +215,7 @@ int mpe_ecosystem_detach (mpe_world_t *world, const char *eco_name) {
             s_attached [i].desc = 0;
             s_attached [i].state = 0;
             s_attached [i].world = 0;
+            s_attached [i].view = 0;
             pthread_mutex_unlock (&s_eco_lock);
             if (d -> detach)
                 d -> detach ((mpe_world_t *) world, st);
@@ -251,6 +260,7 @@ void mpe_ecosystem_detach_everywhere (const char *eco_name) {
         s_attached [idx].desc = 0;
         s_attached [idx].state = 0;
         s_attached [idx].world = 0;
+        s_attached [idx].view = 0;
         pthread_mutex_unlock (&s_eco_lock);
         if (d -> detach)
             d -> detach ((mpe_world_t *) w, st);
@@ -285,6 +295,49 @@ void mpe_ecosystem_post_step (mpe_world_t *world, float dt) {
     } pthread_mutex_unlock (&s_eco_lock);
     for (int i = 0; i < n; i++)
         ds [i] -> post_step ((mpe_world_t *) world, dt, sts [i]);
+}
+
+bool mpe_ecosystem_view_tick (mpe_world_t *world, float dt) {
+    const mpe_ecosystem_view_hooks_t *views [8];
+    void *sts [8];
+    int n = 0;
+    pthread_mutex_lock (&s_eco_lock);
+    for (int i = 0; i < 8; i++) {
+        if (s_attached [i].desc && s_attached [i].world == (const void *) world &&
+            s_attached [i].view && s_attached [i].view -> tick) {
+            views [n] = s_attached [i].view;
+            sts [n] = s_attached [i].state;
+            n++;
+        }
+    } pthread_mutex_unlock (&s_eco_lock);
+    bool owned = false;
+    for (int i = 0; i < n; i++) {
+        if (views [i] -> tick ((mpe_world_t *) world, dt, sts [i])) {
+            owned = true;
+        }
+    }
+    return owned;
+}
+
+void mpe_ecosystem_render (mpe_world_t *world, const float *projection,
+                           const float *view, const float *camera_position,
+                           const float *camera_forward) {
+    const mpe_ecosystem_view_hooks_t *views [8];
+    void *sts [8];
+    int n = 0;
+    pthread_mutex_lock (&s_eco_lock);
+    for (int i = 0; i < 8; i++) {
+        if (s_attached [i].desc && s_attached [i].world == (const void *) world &&
+            s_attached [i].view && s_attached [i].view -> render) {
+            views [n] = s_attached [i].view;
+            sts [n] = s_attached [i].state;
+            n++;
+        }
+    } pthread_mutex_unlock (&s_eco_lock);
+    for (int i = 0; i < n; i++) {
+        views [i] -> render ((mpe_world_t *) world, projection, view,
+                             camera_position, camera_forward, sts [i]);
+    }
 } /* Register built-in ecosystems */
 void mpe_register_ecosystems (void) {
     // Ecosystems loaded as .so files via mpe_loader

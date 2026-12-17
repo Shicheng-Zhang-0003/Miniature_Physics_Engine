@@ -37,7 +37,15 @@ typedef struct {
     bool i_key_pressed, j_key_pressed, k_key_pressed, l_key_pressed;
     bool is_menu_open;
     bool menu_1_pressed, menu_2_pressed, menu_3_pressed;
-    bool menu_4_pressed, menu_5_pressed, menu_6_pressed;
+    bool menu_4_pressed, menu_5_pressed, menu_6_pressed, menu_7_pressed;
+    /* Scene-menu (9) option 7: keybind ownership. false = original engine
+     * keybinds (default); true = the loaded module ecosystem owns the
+     * keyboard — engine-only keys stop arming latches and digits 1-8 are
+     * delivered to the ecosystem view on ecosystem_digit_pressed (1..8,
+     * 0 = none; consumed/cleared by the view tick). 9 stays reserved in
+     * both modes so the scene menu — and this toggle — is always reachable. */
+    bool ecosystem_keybinds_active;
+    int ecosystem_digit_pressed;
     int cad_menu_level; /* MIG WP8: CAD editor model menus on 7/8/9 (editor.h CAD_MENU_PAGE_*) */
     int spawner_menu_level;
     int velocity_menu_level;

@@ -223,14 +223,14 @@ release:
 	$(MAKE) BUILD_DIR=build-release RELEASE_CFLAGS="$(BASE_CFLAGS) -O3 -DNDEBUG" engine
 
 PREFIX ?= $(HOME)/.local
-install: engine mpe-tui ecosystem/capsule/mpe_capsule$(PLUGIN_EXT)
+install: engine mpe-tui ecosystem/capsule/mpe_capsule$(PLUGIN_EXT) potatoworld_ecosystem$(PLUGIN_EXT)
 	install -d $(DESTDIR)$(PREFIX)/bin
 	install -m 0755 engine$(EXE_EXT) $(DESTDIR)$(PREFIX)/bin/mpe-engine$(EXE_EXT)
 	install -m 0755 mpe-tui$(EXE_EXT) $(DESTDIR)$(PREFIX)/bin/mpe-tui$(EXE_EXT)
 	install -d $(DESTDIR)$(PREFIX)/share/mpe/shaders
 	install -m 0644 render/shaders/*.glsl $(DESTDIR)$(PREFIX)/share/mpe/shaders/ || true
 	install -d $(DESTDIR)$(PREFIX)/lib/mpe/ecosystem
-	for m in mfs mgb capsule; do \
+	for m in mfs mgb capsule potatoworld; do \
 	  for f in $$(find ecosystem/$$m -name '*$(PLUGIN_EXT)'); do \
 	    rel=$${f#ecosystem/}; \
 	    install -D -m 0755 $$f $(DESTDIR)$(PREFIX)/lib/mpe/ecosystem/$$rel; \
@@ -271,7 +271,7 @@ check-new-files:
 
 help:
 	@echo "targets: engine (default) | everything (full build-only rebuild: engine, mpe-tui, headless,"
-	@echo "         suite+scalar, all 30 legacy + 15 paranoia binaries, capsule/MFS/MGB modules; runs nothing)"
+	@echo "         suite+scalar, all 30 legacy + 15 paranoia binaries, capsule/MFS/MGB/PotatoWorld modules; runs nothing)"
 	@echo "         optimization: release (engine/mpe-tui/plugins) -O3 | tests -O0 (CFLAGS/RELEASE_CFLAGS channels)"
 	@echo "         debug | release | install | installcheck | installcheck-v1 | clean | distclean"
 	@echo "         test_<name> (build+run) | build_<name> (build only) | paranoia_*"
@@ -282,6 +282,7 @@ help:
 	@echo "           (canonical C suite: 120 registered / 118 blocking, MIN_SUITE_ENTRIES=72)"
 	@echo "         mpe-tui (terminal debugger + snapshot suite) | tui-smoke TUI_OUT=<dir> | ecosystem/*/*.so"
 	@echo "         mfs_ecosystem.so (delegates to ecosystem/mfs/Makefile; OUTDIR=<dir> for build_tests.sh)"
+	@echo "         potatoworld_ecosystem.so (delegates to ecosystem/potatoworld/makefile; auto-loaded at startup)"
 	@echo "         check-deps | check-deps-tui | check-flags | check-new-files (wildcard guard)"
 	@echo "         WARNINGS_AS_ERRORS=1 for -Werror"
 	@echo "         flow: python3 ../../tools/test_runner.py --profile full"
@@ -299,6 +300,7 @@ clean:
 	find . -name '*.d' -delete
 	$(MAKE) -C ecosystem/mfs clean
 	$(MAKE) -C ecosystem/mgb clean
+	$(MAKE) -C ecosystem/potatoworld clean
 	@echo "NOTE: user data status/engine.cfg preserved (use distclean to remove)"
 
 distclean: clean
@@ -314,6 +316,14 @@ distclean: clean
 mfs_ecosystem$(PLUGIN_EXT):
 	$(MAKE) -C ecosystem/mfs all
 	cp ecosystem/mfs/mfs_ecosystem$(PLUGIN_EXT) ./mfs_ecosystem$(PLUGIN_EXT)
+
+# ---- PotatoWorld voxel ecosystem (v16R1/src/ecosystem/potatoworld/) ----
+# Delegates to its own makefile (bundle + standalone plugin + tests).
+# Unlike MFS there is no root copy: the loader only accepts paths jailed
+# under ecosystem/, and startup auto-loads
+# ecosystem/potatoworld/potatoworld_ecosystem.so directly.
+potatoworld_ecosystem$(PLUGIN_EXT):
+	$(MAKE) -C ecosystem/potatoworld all
 
 # ---- MPE terminal debugger + snapshot suite (TUI) ----
 # Terminal-only executable: live ncurses inspector (overview / object+math /
@@ -346,7 +356,7 @@ tui-smoke: build_tui
 	./mpe-tui$(EXE_EXT) --snapshot 60 --scene demo --solver seq-impulse --broadphase hash > $(TUI_OUT)/demo_hash.log
 	@echo "[PASS] tui-smoke: all scenes dump finite state"
 
-.PHONY: clean distclean debug release install installcheck check-deps check-deps-tui check-flags check-new-files help mpe-tui mpe-small build_tui tui-smoke plugins mfs_ecosystem$(PLUGIN_EXT) ecosystem/mfs/mfs_ecosystem$(PLUGIN_EXT) headless build_suite test_suite test_suite_all
+.PHONY: clean distclean debug release install installcheck check-deps check-deps-tui check-flags check-new-files help mpe-tui mpe-small build_tui tui-smoke plugins mfs_ecosystem$(PLUGIN_EXT) ecosystem/mfs/mfs_ecosystem$(PLUGIN_EXT) potatoworld_ecosystem$(PLUGIN_EXT) headless build_suite test_suite test_suite_all
 
 -include $(DEPS)
 
@@ -722,6 +732,6 @@ build_all_paranoia: build_paranoia_freeflight_exact build_paranoia_depenetration
 mgb_bridge:
 	$(MAKE) -C ecosystem/mgb
 everything: engine mpe-tui headless build_suite build_suite_scalar build_all_legacy build_all_paranoia \
-	ecosystem/capsule/mpe_capsule$(PLUGIN_EXT) mfs_ecosystem$(PLUGIN_EXT) mgb_bridge
+	ecosystem/capsule/mpe_capsule$(PLUGIN_EXT) mfs_ecosystem$(PLUGIN_EXT) mgb_bridge potatoworld_ecosystem$(PLUGIN_EXT)
 
 .PHONY: everything build_all_legacy build_all_paranoia mgb_bridge

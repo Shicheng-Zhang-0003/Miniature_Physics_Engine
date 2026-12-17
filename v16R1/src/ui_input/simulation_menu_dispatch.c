@@ -76,6 +76,22 @@ void simulation_menu_dispatch (GtkWidget *parent_window) {
         main_inputs.menu_6_pressed = false;
         GApplication *app = g_application_get_default ();
         if (app) { g_application_quit (app); }
+    }
+    if (main_inputs.menu_7_pressed) {
+        /* Keybind ownership: engine (default) <-> loaded module ecosystem.
+         * Ecosystem mode stops engine-only latches at the key handler and
+         * delivers digits 1-8 to the ecosystem view; 9 remains the scene
+         * menu key in both modes, so this toggle is always reachable. */
+        main_inputs.menu_7_pressed = false;
+        main_inputs.ecosystem_keybinds_active = !main_inputs.ecosystem_keybinds_active;
+        main_inputs.ecosystem_digit_pressed = 0;
+        if (main_inputs.ecosystem_keybinds_active) {
+            event_log_push (0, "keybinds: module ecosystem (digits 1-8 to ecosystem; 9 = this menu)");
+            fprintf (stderr, "[input] keybinds -> ECOSYSTEM (module pack owns keys; 9-menu option 7 to revert)\n");
+        } else {
+            event_log_push (0, "keybinds: engine (original)");
+            fprintf (stderr, "[input] keybinds -> ENGINE (original keybinds)\n");
+        } main_inputs.is_menu_open = false;
     } editor_update_menus (parent_window);
     config_menu_update (parent_window);
     module_config_menu_update (parent_window);

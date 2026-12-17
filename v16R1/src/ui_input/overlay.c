@@ -1,5 +1,7 @@
 /* GTK4: Full port — overlay with GL area. GTK3 preserved under #else. */
 #include "../mpe_engine.h"
+#include "../core/mpe_loader.h"
+#include "../ecosystem/potatoworld/render/potatoworld_hud.h"
 #include "overlay.h"
 #include "object_spawner.h"
 #include "resize_panel.h" /* SANDBOX S4a: per-frame slider/selection sync */
@@ -14,6 +16,18 @@ static GtkWidget *spawner_menu_label = NULL;
 static GtkWidget *velocity_menu_label = NULL;
 static GtkWidget *object_menu_label = NULL;
 static GtkWidget *config_menu_label = NULL;
+/* PotatoWorld HUD (original-game overlay, restored): crosshair emphasis,
+ * hearts/hunger rows and the 9-slot hotbar. Widgets are created hidden;
+ * the bundle snapshot (resolved per frame by name) decides visibility,
+ * so the sandbox HUD is unchanged when no view is active. */
+static GtkWidget *pw_hearts_box = NULL;
+static GtkWidget *pw_hearts_labels[10] = {NULL};
+static GtkWidget *pw_hunger_box = NULL;
+static GtkWidget *pw_hunger_labels[10] = {NULL};
+static GtkWidget *pw_hotbar_box = NULL;
+static GtkWidget *pw_hotbar_labels[9] = {NULL};
+static GtkWidget *pw_held_label = NULL;
+static bool pw_hud_was_active = false;
 extern input_status main_inputs;
 extern camera main_camera_fov;
 extern int selected_object;
@@ -110,6 +124,60 @@ GtkWidget *overlay_initialise (GtkWidget *gl_drawing_area_widget) {
     gtk_widget_set_halign (config_menu_label, GTK_ALIGN_CENTER);
     gtk_widget_set_valign (config_menu_label, GTK_ALIGN_CENTER);
     gtk_overlay_add_overlay (GTK_OVERLAY (ui_overlay_container), config_menu_label);
+    /* PotatoWorld HUD widgets (hidden until the bundle snapshot reports an
+     * active first-person view). Layout mirrors the original game:
+     * hearts top-left under the debug label, hunger below them, held-item
+     * label above the bottom-center hotbar. Every widget is
+     * can-target=FALSE like the labels above, so clicks still reach the
+     * GL area's gesture controller. */
+    pw_hearts_box = gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 2);
+    gtk_widget_set_can_target (pw_hearts_box, FALSE);
+    gtk_widget_set_halign (pw_hearts_box, GTK_ALIGN_START);
+    gtk_widget_set_valign (pw_hearts_box, GTK_ALIGN_START);
+    gtk_widget_set_margin_top (pw_hearts_box, 28);
+    gtk_widget_set_margin_start (pw_hearts_box, 6);
+    for (int i = 0; i < 10; i++) {
+        pw_hearts_labels[i] = gtk_label_new ("♥");
+        gtk_widget_set_can_target (pw_hearts_labels[i], FALSE);
+        gtk_box_append (GTK_BOX (pw_hearts_box), pw_hearts_labels[i]);
+    }
+    gtk_overlay_add_overlay (GTK_OVERLAY (ui_overlay_container), pw_hearts_box);
+    pw_hunger_box = gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 2);
+    gtk_widget_set_can_target (pw_hunger_box, FALSE);
+    gtk_widget_set_halign (pw_hunger_box, GTK_ALIGN_START);
+    gtk_widget_set_valign (pw_hunger_box, GTK_ALIGN_START);
+    gtk_widget_set_margin_top (pw_hunger_box, 52);
+    gtk_widget_set_margin_start (pw_hunger_box, 6);
+    for (int i = 0; i < 10; i++) {
+        pw_hunger_labels[i] = gtk_label_new ("🍗");
+        gtk_widget_set_can_target (pw_hunger_labels[i], FALSE);
+        gtk_box_append (GTK_BOX (pw_hunger_box), pw_hunger_labels[i]);
+    }
+    gtk_overlay_add_overlay (GTK_OVERLAY (ui_overlay_container), pw_hunger_box);
+    pw_held_label = gtk_label_new ("");
+    gtk_widget_set_can_target (pw_held_label, FALSE);
+    gtk_widget_set_halign (pw_held_label, GTK_ALIGN_CENTER);
+    gtk_widget_set_valign (pw_held_label, GTK_ALIGN_END);
+    gtk_widget_set_margin_bottom (pw_held_label, 62);
+    gtk_overlay_add_overlay (GTK_OVERLAY (ui_overlay_container), pw_held_label);
+    pw_hotbar_box = gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 4);
+    gtk_widget_set_can_target (pw_hotbar_box, FALSE);
+    gtk_widget_set_halign (pw_hotbar_box, GTK_ALIGN_CENTER);
+    gtk_widget_set_valign (pw_hotbar_box, GTK_ALIGN_END);
+    gtk_widget_set_margin_bottom (pw_hotbar_box, 8);
+    for (int i = 0; i < 9; i++) {
+        GtkWidget *lbl = gtk_label_new (" ");
+        gtk_widget_set_can_target (lbl, FALSE);
+        gtk_label_set_justify (GTK_LABEL (lbl), GTK_JUSTIFY_CENTER);
+        gtk_widget_set_size_request (lbl, 58, 44);
+        gtk_box_append (GTK_BOX (pw_hotbar_box), lbl);
+        pw_hotbar_labels[i] = lbl;
+    }
+    gtk_overlay_add_overlay (GTK_OVERLAY (ui_overlay_container), pw_hotbar_box);
+    gtk_widget_set_visible (pw_hearts_box, FALSE);
+    gtk_widget_set_visible (pw_hunger_box, FALSE);
+    gtk_widget_set_visible (pw_held_label, FALSE);
+    gtk_widget_set_visible (pw_hotbar_box, FALSE);
     return ui_overlay_container;
 }
 static void overlay_append_stats_text (char *buffer, size_t buffer_size) {
@@ -128,17 +196,116 @@ static void overlay_append_stats_text (char *buffer, size_t buffer_size) {
             snprintf (buffer + sl, buffer_size - sl, " | Sleep:%d", debug_last_sleeping_object_count);
     }
 }
+typedef int (*pw_hud_snapshot_fn) (mpe_world_t *world, potatoworld_hud_t *out);
+
+static void overlay_potatoworld_hud_set_visible (bool visible) {
+    if (pw_hearts_box) { gtk_widget_set_visible (pw_hearts_box, visible); }
+    if (pw_hunger_box) { gtk_widget_set_visible (pw_hunger_box, visible); }
+    if (pw_held_label) { gtk_widget_set_visible (pw_held_label, visible); }
+    if (pw_hotbar_box) { gtk_widget_set_visible (pw_hotbar_box, visible); }
+}
+
+/* Restored original-game HUD, fed by the bundle snapshot (resolved per
+ * call by ecosystem name, never cached across dlopen/dlclose — same
+ * pattern as the module-config menu). Hidden unless the PotatoWorld
+ * first-person view is active on the primary world. */
+static void overlay_potatoworld_hud_update (void) {
+    pw_hud_snapshot_fn fn =
+        (pw_hud_snapshot_fn) mpe_loader_symbol ("potatoworld", "potatoworld_hud_snapshot");
+    potatoworld_hud_t snap;
+    bool active = fn && fn (physics_world_get_primary (), &snap) == 1;
+    if (!active) {
+        overlay_potatoworld_hud_set_visible (false);
+        if (pw_hud_was_active && crosshair_label) {
+            gtk_label_set_text (GTK_LABEL (crosshair_label), "+");
+            pw_hud_was_active = false;
+        } return;
+    }
+    const bool creative = (snap.game_mode == 1);
+    float per_heart = snap.max_health > 0.0f ? snap.max_health / 10.0f : 2.0f;
+    if (per_heart <= 0.0f) { per_heart = 2.0f; }
+    float per_food = snap.max_hunger > 0.0f ? snap.max_hunger / 10.0f : 2.0f;
+    if (per_food <= 0.0f) { per_food = 2.0f; }
+    for (int i = 0; i < 10; i++) {
+        const char *markup;
+        float h = snap.health - (float) i * per_heart;
+        if (creative) {
+            markup = "<span foreground='#64b5f6' size='large'>♥</span>";
+        } else if (h >= per_heart) {
+            markup = "<span foreground='#e53935' size='large'>♥</span>";
+        } else if (h >= per_heart * 0.5f) {
+            markup = "<span foreground='#ff8a80' size='large'>♥</span>";
+        } else if (snap.health > 0.0f) {
+            markup = "<span foreground='#424242' size='large'>♡</span>";
+        } else {
+            markup = "<span foreground='#212121' size='large'>♡</span>";
+        }
+        if (pw_hearts_labels[i]) { gtk_label_set_markup (GTK_LABEL (pw_hearts_labels[i]), markup); }
+    }
+    for (int i = 0; i < 10; i++) {
+        const char *markup;
+        float h = snap.hunger - (float) i * per_food;
+        if (creative) {
+            markup = "<span foreground='#2e2e2e' size='large'>·</span>";
+        } else if (h >= per_food) {
+            markup = "<span foreground='#8d6e63' size='large'>🍖</span>";
+        } else if (h >= per_food * 0.5f) {
+            markup = "<span foreground='#bcaaa4' size='large'>🍖</span>";
+        } else {
+            markup = "<span foreground='#424242' size='large'>♡</span>";
+        }
+        if (pw_hunger_labels[i]) { gtk_label_set_markup (GTK_LABEL (pw_hunger_labels[i]), markup); }
+    }
+    for (int i = 0; i < 9; i++) {
+        if (!pw_hotbar_labels[i]) { continue; }
+        const potatoworld_hud_slot_t *slot = &snap.slots[i];
+        const char *bg = (i == snap.selected_slot) ? "#ffd54f" : "#3e2723";
+        char markup [192];
+        if (slot->count > 0) {
+            snprintf (markup, sizeof (markup),
+                      "<span background='%s' foreground='white'><b>%s</b> %s x%d</span>",
+                      bg, slot->icon ? slot->icon : " ", slot->name ? slot->name : "?", slot->count);
+        } else {
+            snprintf (markup, sizeof (markup), "<span background='%s'>   </span>", bg);
+        }
+        gtk_label_set_markup (GTK_LABEL (pw_hotbar_labels[i]), markup);
+    }
+    if (pw_held_label) {
+        char buf [256];
+        int len = snprintf (buf, sizeof (buf), "<b>Holding:</b> %s", snap.held_name ? snap.held_name : "?");
+        if (len < 0) { len = 0; }
+        if (snap.held_count > 0 && len < (int) sizeof (buf)) {
+            len += snprintf (buf + len, sizeof (buf) - (size_t) len, " x%d", snap.held_count);
+        }
+        if (snap.target_name && snap.target_name[0] && len < (int) sizeof (buf)) {
+            len += snprintf (buf + len, sizeof (buf) - (size_t) len, " | <b>Aiming:</b> %s", snap.target_name);
+        }
+        if (snap.break_progress >= 0.0f && len < (int) sizeof (buf)) {
+            snprintf (buf + len, sizeof (buf) - (size_t) len, " (Breaking %.0f%%)",
+                      (double) (snap.break_progress * 100.0f));
+        }
+        gtk_label_set_markup (GTK_LABEL (pw_held_label), buf);
+    }
+    overlay_potatoworld_hud_set_visible (true);
+    if (!pw_hud_was_active && crosshair_label) {
+        gtk_label_set_markup (GTK_LABEL (crosshair_label), "<b><span size='large'>+</span></b>");
+        pw_hud_was_active = true;
+    }
+}
 void overlay_update (void) {
     resize_panel_sync (); /* SANDBOX S4a: follow selection changes every frame */
     mig_editor_sync ();   /* MIG WP4 4.4: keep the spec editor in sync */
+    overlay_potatoworld_hud_update (); /* restored original-game HUD (bundle-fed) */
     float adj = g_cfg.ui.change_rate_game;
     if (menu_label) {
         if (main_inputs.is_menu_open) {
             char buf [512];
             snprintf (buf, sizeof (buf),
                       "-- Scene Menu --\nObjects: %d | Joints: %d\n\n1: Save Scene\n2: Load Scene\n3: Clear Scene\n4: "
-                      "Save Config\n5: Reset Config\n6: Exit",
-                      (physics_world_get_primary () -> body_count), (physics_world_get_primary () -> spring_joint_count));
+                      "Save Config\n5: Reset Config\n6: Exit\n7: Keybinds: %s",
+                      (physics_world_get_primary () -> body_count), (physics_world_get_primary () -> spring_joint_count),
+                      main_inputs.ecosystem_keybinds_active ? "Ecosystem (module pack)"
+                                                            : "Engine");
             gtk_label_set_text (GTK_LABEL (menu_label), buf);
             gtk_widget_set_visible (menu_label, TRUE);
         } else

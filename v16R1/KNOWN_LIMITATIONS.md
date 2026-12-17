@@ -2,9 +2,10 @@
 
 > What MPE does **not** do, what is unsupported, and what is a documented
 > frontier. Every item here is measured, tracked, and labeled. Current
-> verification baseline (2026-12-07): canonical C suite 120
-> total (118 blocking + 2 diag-informational), quick profile 134/134 checks
-> green, full profile 413 checks / 411 passed / 2 xfailed / 30 informational /
+> verification baseline (2026-12-17): canonical C suite 120
+> total (118 blocking + 2 diag-informational), quick profile 137/137 checks
+> green (incl. PotatoWorld gate), full profile 416 checks / 414 passed /
+> 2 xfailed / 32 informational /
 > 0 blocking; `audit_*`, MIG, CAD, scene, sanitizer, MFS, TUI, and engine
 > gates cover repaired defects and opt-in policies.
 
