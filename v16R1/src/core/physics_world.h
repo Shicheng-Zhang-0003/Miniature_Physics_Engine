@@ -108,7 +108,17 @@ typedef struct physics_world {
      * (global singleton, back-compat). Call physics_world_set_config()
      * to bind a foreign/isolated mpe_config_t. Hot path must read
      * via mpe_world_cfg(world), never g_cfg directly, so two worlds
-     * can hold different gravity/iters/slop. */
+     * can hold different gravity/iters/slop.
+     * TRUTH 2026-12-20 (by-value bind): set_config COPIES any non-g_cfg
+     * config into cfg_store and points cfg at it, so the caller's struct
+     * may be a frame-local temporary — it no longer has to outlive the
+     * world (the old borrow contract left w->cfg dangling on a returning
+     * frame: red-team stack-use-after-return, patched in tests only).
+     * Post-bind edits to the CALLER's struct do not propagate; edit via
+     * mpe_world_cfg_mut() or call set_config() again. Binding &g_cfg
+     * stays a live pointer: it is process-lifetime, so there is no
+     * lifetime hazard, and copying it would decouple registry edits. */
+    mpe_config_t cfg_store; /* owned copy backing cfg under by-value bind */
     mpe_config_t *cfg;
     /* Non-NULL only while physics_world_step owns the tick. Points at a
      * BY-VALUE snapshot of cfg, so mid-tick menu/module edits cannot change
@@ -272,7 +282,7 @@ void physics_world_cleanup (physics_world *world);
  * physics_world_step snapshots the bound config by value for the duration of a
  * tick, so mutating the bound config does not tear a step, but freeing or
  * moving the config while bound is undefined behavior. */
-void physics_world_set_config (physics_world *world, mpe_config_t *cfg);
+void physics_world_set_config (physics_world *world, const mpe_config_t *cfg);
 mpe_config_t *physics_world_get_config (physics_world *world);
 /* Opt-in experimental solver policies (see the world fields above). */
 void physics_world_set_warm_start_compression_policy (physics_world *world, bool enable);

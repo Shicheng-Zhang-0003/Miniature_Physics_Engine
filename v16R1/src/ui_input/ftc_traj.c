@@ -131,8 +131,9 @@ static int ftrj_begin (physics_world *w, ftc_robot *r, rigidbody *ch, float lp, 
     constraint_pool_init (&s_pred);
     s_pred_live = 1;
     /* Same solver/gravity/restitution settings as the live world (a copy
-     * bound to the throwaway world; a stack copy would dangle). Only the
-     * iteration count is reduced, and that is measured fidelity-neutral. */
+     * bound to the throwaway world — since the 2026-12-20 by-value bind
+     * set_config copies it, so even a stack local would be safe now). Only
+     * the iteration count is reduced, and that is measured fidelity-neutral. */
     s_pred_cfg = *mpe_world_cfg (w);
     s_pred_cfg.timestep.solver_iterations = FTRJ_ITERATIONS;
     physics_world_set_config (&s_pred, &s_pred_cfg);

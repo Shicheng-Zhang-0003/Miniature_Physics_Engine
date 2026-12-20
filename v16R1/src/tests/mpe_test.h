@@ -267,8 +267,9 @@ static inline void mpe_floor_plane (physics_world *w, float mus, float muk) {
  * satisfiable by the emergency clamp alone (a no-op solver still reports
  * y=support and passes). With it off, only genuine contact manifolds can
  * hold a body up. The copy is taken from the (regime-applied) g_cfg, so all
- * other tunables — including the active test regime — carry over; the
- * caller's mpe_config_t slot must outlive the stepping loop. */
+ * other tunables — including the active test regime — carry over. The slot
+ * is caller-owned for readability; since the 2026-12-20 by-value bind,
+ * set_config copies it, so the slot no longer has to outlive the loop. */
 static inline void mpe_world_no_net (physics_world *w, mpe_config_t *slot) {
     *slot = g_cfg;
     slot -> boundary.safety_net_enabled = 0;

@@ -88,7 +88,7 @@ Key accessors:
 void physics_world_init (physics_world *world);
 void physics_world_cleanup (physics_world *world);
 void physics_world_step (physics_world *world, float dt);
-void physics_world_set_config (physics_world *world, mpe_config_t *cfg);
+void physics_world_set_config (physics_world *world, const mpe_config_t *cfg);
 mpe_config_t *physics_world_get_config (physics_world *world);
 static inline const mpe_config_t *mpe_world_cfg (const physics_world *world);
 int physics_world_add_sphere / add_cube / add_cylinder / add_custom (...);

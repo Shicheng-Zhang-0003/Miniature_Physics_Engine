@@ -13,7 +13,7 @@
 
 typedef struct {
     physics_world world;
-    mpe_config_t config;      /* owned copy; physics_world borrows &config */
+    mpe_config_t config;      /* owned copy; set_config COPIES it into the world (2026-12-20 by-value bind) */
     float accumulator;        /* unsimulated time carry */
     float last_frame_dt;      /* last advance frame dt (clamped) */
     float last_alpha;         /* alpha returned by last advance */

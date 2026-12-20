@@ -1054,10 +1054,27 @@ void physics_world_cleanup (physics_world *world) {
     world -> body_capacity = 0;
     world -> cfg = &g_cfg;
 }
-void physics_world_set_config (physics_world *world, mpe_config_t *cfg) {
+void physics_world_set_config (physics_world *world, const mpe_config_t *cfg) {
     if (!world)
         return;
-    world -> cfg = cfg ? cfg : &g_cfg;
+    /* TRUTH 2026-12-20: bind BY VALUE. The old contract borrowed the
+     * caller's pointer, so a stack-local mpe_config_t left w->cfg pointing
+     * at a dead frame after return — a confirmed stack-use-after-return
+     * (red team), worked around in tests with static thread_local slots
+     * instead of being fixed here. The world now copies cfg into its own
+     * cfg_store and points cfg at that copy, so a temporary is safe and
+     * the caller's struct may die immediately. Consequence: post-bind edits
+     * to the caller's struct no longer propagate — edit the world's copy
+     * via mpe_world_cfg_mut(), or call set_config() again. &g_cfg (and
+     * NULL) keep the live-pointer bind: process-lifetime storage has no
+     * lifetime hazard, and a copy would silently decouple later registry
+     * edits from worlds bound to the global. */
+    if (!cfg || cfg == &g_cfg) {
+        world -> cfg = &g_cfg;
+        return;
+    }
+    world -> cfg_store = *cfg;
+    world -> cfg = &world -> cfg_store;
 }
 void physics_world_set_warm_start_compression_policy (physics_world *world, bool enable) {
     if (world) { world -> warm_start_compression_policy = enable; }

@@ -89,6 +89,19 @@ static const mpe_module_desc_t audit_cfg_desc = {
     .stage_detach = NULL
 };
 
+/* By-value bind regression: set_config used to borrow the caller's
+ * pointer, so binding a frame-local config left w->cfg dangling after the
+ * helper returned (red-team stack-use-after-return; ASan trips on the next
+ * step). With by-value binding the helper's frame may die and the world
+ * must keep running on its own copy. Folded into audit_config_snapshot so
+ * the registry count (and every published count derived from it) stays
+ * put. */
+static void audit_lifetime_bind (physics_world *w) {
+    mpe_config_t local = audit_cfg ();
+    local.world.gravity = -3.0f;
+    physics_world_set_config (w, &local);
+}
+
 int mpe_t_audit_config_snapshot (void) {
     mpe_test_t t;
     mpe_test_begin (&t, "audit_cfg_snapshot");
@@ -116,13 +129,34 @@ int mpe_t_audit_config_snapshot (void) {
             MPE_CHECK_NEAR (&t, s -> live_before, -9.81f, 1e-6f, "live cfg before hook");
             MPE_CHECK_NEAR (&t, s -> snap_before, -9.81f, 1e-6f, "tick snapshot before hook");
         }
-        MPE_CHECK_NEAR (&t, cfg.world.gravity, -1.0f, 1e-6f, "live mid-tick mutation stuck");
+        /* By-value bind (2026-12-20): the mid-tick mutation lands in the
+         * WORLD's config copy; the caller's struct is deliberately
+         * decoupled (it used to alias the world's pointer, which is what
+         * made a returning frame leave w->cfg dangling). */
+        MPE_CHECK_NEAR (&t, mpe_world_cfg (&w) -> world.gravity, -1.0f, 1e-6f, "live mid-tick mutation stuck");
+        MPE_CHECK_NEAR (&t, cfg.world.gravity, -9.81f, 1e-6f, "caller struct decoupled from world copy");
         MPE_CHECK (&t, w.step_cfg == NULL);
-        MPE_CHECK (&t, mpe_world_step_cfg (&w) == &cfg);
+        MPE_CHECK (&t, mpe_world_step_cfg (&w) == mpe_world_cfg (&w));
         MPE_CHECK (&t, physics_world_detach_module (&w, "audit_cfg_snapshot_module") == 0);
     }
     MPE_CHECK (&t, mpe_unregister_module ("audit_cfg_snapshot_module") == 0);
     physics_world_cleanup (&w);
+
+    /* Frame-death check for the by-value bind: the helper's stack-local
+     * config is gone, yet the world must still hold -3.0f on its own copy
+     * and step cleanly on it (under ASan the old borrow contract died
+     * here: stack-use-after-return on the first step). */
+    physics_world w2;
+    physics_world_init (&w2);
+    audit_lifetime_bind (&w2);
+    MPE_CHECK_NEAR (&t, mpe_world_cfg (&w2) -> world.gravity, -3.0f, 1e-6f, "bound copy outlives helper frame");
+    int bi2 = physics_world_add_sphere (&w2, 0.5f, 1.0f, (vector3) {0.0f, 5.0f, 0.0f});
+    MPE_CHECK (&t, bi2 >= 0);
+    float y0 = bi2 >= 0 ? w2.bodies [bi2].position.y : 0.0f;
+    for (int i = 0; i < 30; i++) { physics_world_step (&w2, 1.0f / 60.0f); }
+    MPE_CHECK_NEAR (&t, mpe_world_cfg (&w2) -> world.gravity, -3.0f, 1e-6f, "copy survives stepping");
+    MPE_CHECK (&t, bi2 >= 0 && w2.bodies [bi2].position.y < y0); /* the -3.0f copy actually drove the step */
+    physics_world_cleanup (&w2);
 
     /* WP7 7.0e raised MIG/CAD to 64 parts, but the schema still clamped to
      * the old P2 cap of 16, so a caller could not opt into the frozen ceiling.
@@ -1101,9 +1135,11 @@ int mpe_t_audit_hull_cylinder_pair (void) {
     w.bodies [ci].position = (vector3) {50.0f, 0.0f, 0.0f};
     collision_data miss = {0};
     MPE_CHECK (&t, !mpe_hull_collide_cylinder (&w.bodies [hi], &w.bodies [ci], &miss, &w));
-    /* Flag-off refuses loudly exactly once per attempt. */
+    /* Flag-off refuses loudly exactly once per attempt. (2026-12-20
+     * by-value bind: mutate the world's own copy — editing the caller's
+     * cfg no longer reaches the world.) */
     int skips_before = w.hull_flag_skips;
-    cfg.composite.hull = 0;
+    mpe_world_cfg_mut (&w) -> composite.hull = 0;
     MPE_CHECK (&t, !mpe_hull_collide_cylinder (&w.bodies [hi], &w.bodies [ci], &miss, &w));
     MPE_CHECK (&t, w.hull_flag_skips == skips_before + 1);
     physics_world_cleanup (&w);

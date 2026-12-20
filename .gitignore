@@ -34,6 +34,10 @@ build/
 # ============ Backup / scratch files ============
 *.bak
 *.bak_*
+# Hyphen variant: *.bak_* only matches underscores, so seven 2026-10-25
+# ftc_traj/gamepad_drive backups (*.bak-20261025-*) were tracked anyway.
+# Gap closed 2026-12-20; keep all three spellings.
+*.bak-*
 *.orig
 *.rej
 *~

@@ -31,7 +31,7 @@ world" lives in `core/mpe_primary.c`; headless code should declare its own.)
 ```c
 void physics_world_init    (physics_world *world);
 void physics_world_cleanup (physics_world *world);
-void physics_world_set_config (physics_world *world, mpe_config_t *cfg); /* rebind per-world config */
+void physics_world_set_config (physics_world *world, const mpe_config_t *cfg); /* rebind per-world config (COPIES cfg; &g_cfg stays live) */
 void physics_world_clear   (physics_world *world);           /* remove all bodies */
 void physics_world_step    (physics_world *world, float dt); /* the canonical advance */
 ```

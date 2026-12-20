@@ -42,6 +42,12 @@ HERE="$(cd "$(dirname "$0")" && pwd)"
 # artifacts it untracks) while 475-MPE has a different one at its own root
 # covering its own layout. Requiring those two to match would be requiring
 # two repositories to be the same repository.
+#
+# 2026-12-20: .github/ joins that exclusion class. CI config is per-repo
+# by the same argument (the 461 workflow checks 475 out as a sibling and
+# runs build_tests.sh + this guard; the embedded twin has no standalone CI
+# surface), and .yml was never in the SYNC_CONTRACT source classes
+# (.c/.h/.md/.sh/.mk).
 
 # ---- locate the embedded (475) copy --------------------------------------
 # Ordered candidates: explicit override, then the two known layouts, then a
@@ -56,7 +62,8 @@ elif [ -d "$HERE/../475-MPE/v16R1/src/ecosystem/mfs" ]; then
     # script at the standalone 461 root -> sibling 475-MPE
     EMBED="$(cd "$HERE/../475-MPE/v16R1/src/ecosystem/mfs" && pwd)"
 elif [ -d "$HERE/../v16R1/src/ecosystem/mfs" ]; then
-    # script at a 461-like root that is itself under a v15S parent
+    # script at a 461-like root that sits directly under the engine-repo
+    # parent (the directory that CONTAINS v16R1 — once called v15S)
     EMBED="$(cd "$HERE/../v16R1/src/ecosystem/mfs" && pwd)"
 else
     CAND="$(cd "$HERE/../.." 2>/dev/null && pwd || true)"
@@ -107,7 +114,7 @@ fi
 # different objects now. Verified before excluding: exactly one readme per
 # twin root, no nested readme.md candidates in either tree, so a name
 # exclusion stays surgical. Verified after: guard green.
-DRIFT="$(diff -rq "$STAND" "$EMBED" --exclude=.git --exclude=build --exclude=temp --exclude=plugins --exclude='*.o' --exclude='*.d' --exclude='*.so' --exclude='*.dll' --exclude='*.exe' --exclude='*.a' --exclude='*.lib' --exclude=sync_mfs_check.sh --exclude=.gitignore --exclude=LICENSE --exclude=readme.md 2>&1 || true)"
+DRIFT="$(diff -rq "$STAND" "$EMBED" --exclude=.git --exclude=.github --exclude=build --exclude=temp --exclude=plugins --exclude='*.o' --exclude='*.d' --exclude='*.so' --exclude='*.dll' --exclude='*.exe' --exclude='*.a' --exclude='*.lib' --exclude=sync_mfs_check.sh --exclude=.gitignore --exclude=LICENSE --exclude=readme.md 2>&1 || true)"
 if [ -n "$DRIFT" ]; then
   echo "[sync-mfs] DRIFT DETECTED (standalone vs embedded):"
   echo "[sync-mfs]   standalone: $STAND"

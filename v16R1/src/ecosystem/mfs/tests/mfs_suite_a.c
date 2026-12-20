@@ -414,8 +414,12 @@ int mfs_t_odometry (void) {
                 float dx_odom = robot -> odom_x;
                 MFS_INFO ("Phase 2: strafe: physics dx=%.4f odometry dx=%.4f", dx_phys, dx_odom);
                 /* Transmit half is hard-gated (analytic lateral). Tracking
-                 * half hard-passes since the voltage-scaling fix (~25% vs
-                 * 30% allowed); the XFAIL stays as fallback tripwire. */
+                 * half is OPEN (MFS-STRAFE-F2): whenever odometry drifts
+                 * outside the 30% band this prints [XFAIL] instead of a
+                 * gate. Do not replace this note with a passing figure —
+                 * an earlier "hard-passes ~25%" claim here was stale and
+                 * contradicted the log it claimed to summarize; the suite
+                 * log is the truth (see readme / KNOWN_FAILURES F2). */
                 MFS_CHECK (t_ptr, fabsf (dx_phys) >= 0.1f);
                 if (fabsf (dx_phys) >= 0.1f && (dx_odom * dx_phys) > 0.0f &&
                     fabsf (dx_odom - dx_phys) <= 0.3f * fabsf (dx_phys)) {

@@ -57,7 +57,9 @@
 > past the kinematic ceiling. Root cause is structural (analytic-mode hubs
 > ship zero friction, so there is no longitudinal traction path) and every
 > cheap bound tested either failed or destroyed the F1 strafe. It is ticketed
-> as `[MECANUM-PIVOT]` with its elimination table. Suite **17 gated, 17/17**.
+> as `[MECANUM-PIVOT]` with its elimination table. Suite **17 gated, 17/17**
+> *as of that audit* — history, not today's registry: the current count is in
+> the dated **Status** header at the top of this file (38 gated).
 
 > **Audit state (2026-10-05).** The 2026-10-02 drift recurred with the
 > guard working correctly and nobody reading it. This tree had again fallen
@@ -185,7 +187,7 @@ Design rules modules follow (and future modules should too):
 From `v16R1/src` (canonical — what CI and the release ritual use):
 
 ```
-ecosystem/mfs/build_tests.sh            # full FTC suite (17 inner via unified mfs_suite --all, + build checks + ungated diags)
+ecosystem/mfs/build_tests.sh            # full FTC suite (38 inner via unified mfs_suite --all, + build checks + ungated diags)
 ecosystem/mfs/build_tests.sh --build-only
 ```
 

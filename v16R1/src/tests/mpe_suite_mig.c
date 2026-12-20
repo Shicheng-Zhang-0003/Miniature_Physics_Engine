@@ -854,7 +854,10 @@ int mpe_t_mig_composite_pool (void) {
     int base4 = physics_world_composite_parts_append (&w, src, 6, 0, &stored);
     MPE_CHECK (&t, base4 == 19 && stored == 4 && w.composite_part_count == 23);
     MPE_CHECK (&t, mpe_clamp_composite_total () == cbefore + 1ul);
-    local_cfg.composite.max_parts = 99;
+    /* By-value bind (2026-12-20): set_config copies, so post-bind edits to
+     * local_cfg no longer reach the world — raise the cap on the world's
+     * own copy instead (same observable behaviour this gate always had). */
+    mpe_world_cfg_mut (&w) -> composite.max_parts = 99;
     stored = -1;
     int base5 = physics_world_composite_parts_append (&w, src, 20, 0, &stored);
     MPE_CHECK (&t, base5 == 23 && stored == 20 && w.composite_part_count == 43);
@@ -1930,11 +1933,12 @@ int mpe_t_mig_floor_ccd_composite (void) {
 static int mpe_mig_stack_scene (physics_world *w, int composite) {
     physics_world_init (w);
     constraint_pool_init (w);
-    /* The world keeps the caller's config POINTER for the whole lifetime, so
-     * this must outlive the helper's frame. A local used to leave w->cfg
-     * dangling (ASan stack-use-after-return on the first later step). Both
-     * scenes deliberately use identical values, so one thread-local copy is
-     * sufficient and avoids a heap allocation/free pair here. */
+    /* 2026-12-20: set_config now COPIES (by-value bind), so this thread-
+     * local is no longer a lifetime requirement — a plain local would be
+     * safe too. Kept as-is: both scenes deliberately use identical values,
+     * one shared slot avoids a heap allocation/free pair per scene, and the
+     * ASan-proven failure mode this documents (the old pointer borrow left
+     * w->cfg dangling on the helper's return) stays written down. */
     static _Thread_local mpe_config_t cfg;
     cfg = g_cfg;
     cfg.world.gravity = -9.81f;
