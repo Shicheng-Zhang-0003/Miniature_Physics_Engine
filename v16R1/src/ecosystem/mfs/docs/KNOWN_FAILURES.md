@@ -1858,6 +1858,34 @@ findable with a standalone probe.
 > `odometry_yaw` still prints [XFAIL][MECANUM-PIVOT] (98.8% over the
 > 0.7 s window). Ticket stays OPEN; the torque-budget/roll-traction
 > re-baseline below remains the actual fix.
+>
+> DESPOT-2026-12-20 root-cause experiments (per-tick probes of the
+> sustained-rotate rig, shipped equilibrium -4.32 rad/s at 26.9:1):
+> steady state motors deliver only ±0.09-0.27 N·m in a period-3 limit
+> cycle with wheels at ~0 spin, while closure slip is dominated by the
+> motor's own per-tick increment (dv_a_motor ±0.2-0.64 m/s flipping
+> force sign tick-to-tick; mount slip along the roller axle is only
+> -0.13 m/s). Falsified levers, all measured then reverted: per-wheel
+> torque budget at the cone (motor torque never reaches the ~0.97 N·m
+> budget — non-binding by 4x, the pre-governor prescription does not
+> engage this regime); roll-direction closure independent (gains
+> 0.1/0.2/0.4: pivot equilibrium -4.28/-4.27/-4.15, unmoved; strafe
+> breaks by 0.4) and coupled 2x2 impulse solve (pivot -1.82 but strafe
+> transmit collapses 0.99 m -> 0.13 m — the roll direction is the
+> roller's free direction and must stay free); dv_a_motor inclusion
+> factor beta 0/0.5 (pivot unmoved; strafe tracking breaks — inclusion
+> is load-bearing there); explicit measured-speed motor path (-3.81,
+> partial); observer frozen (-3.62, partial contributor). KP=0 control
+> confirms the chiral loop DUMPS energy (runaway to -10.6 without it).
+> Mechanism as measured: a motor-plan/closure/governor limit cycle
+> (planned-speed implicit solve + observer + slew rectified through
+> the closure) pumps yaw moment against the rate tracker; the
+> equilibrium is robust to every tire-side lever tried. The remaining
+> root fixes are the MOTOR-II planner rework (measured-speed current
+> evaluation, stall-endpoint re-validation — the SKATE entry's landing
+> unit) and/or a two-DOF wheel+roller analytic model, both full
+> re-baseline tasks. Do not re-attempt the falsified levers above
+> without new evidence.
 
 **Not fixed.** Recorded with its diagnosis because the obvious fixes make the
 drivetrain worse, and that is worth more than a bad patch.
