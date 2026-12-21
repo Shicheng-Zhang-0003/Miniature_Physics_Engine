@@ -1802,7 +1802,11 @@ int mfs_t_select (void) {
  * 0.833x of the commanded moment). Full authority lets the rate loop
  * converge to its 4.5 rad/s target with LESS overshoot, not more:
  * re-measured peaks 5.717 (26.9, end 5.097) and 5.073 (13.7, end 4.703)
- * — down from 5.919/5.16 pre-fix. The 8.0/7.5 bands keep their margin. */
+ * — down from 5.919/5.16 pre-fix. The 8.0/7.5 bands keep their margin.
+ * DESPOT-2026-12-20: yaw target is now ceiling-derived per preset
+ * (robot.c mfs_yaw_rate_target_max; 26.9 ceiling 2.65 < universal 4.5).
+ * Re-measured from the log: 26.9 peak 4.511 / end 4.323; 13.7 unchanged
+ * (5.081 / 4.705). Bands unchanged — margin grew, gates did not move. */
 int mfs_t_yaw_stability (void) {
     mfs_test_t t;
     mfs_test_begin (&t, "yaw_stability");

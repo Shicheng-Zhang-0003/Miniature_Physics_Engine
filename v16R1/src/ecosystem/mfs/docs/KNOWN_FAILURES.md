@@ -1841,6 +1841,23 @@ findable with a standalone probe.
 > damping shortfall is still structural (plus a measured lift feedback), and
 > the rejected patches below stay rejected. Stability control bounds the
 > symptom; it does not fix the tire. Do not close this on the gate.
+>
+> DESPOT-2026-12-20 update: the universal 4.5 rad/s yaw-rate target sat
+> ABOVE the 26.9:1 kinematic ceiling (2.65 rad/s), so sustained full
+> rotate equilibrated at -5.08 rad/s (peak 5.74) with wheels near-zero
+> spin — scrubbing, not rolling; odometry yaw reads ~1-4% of true. The
+> target is now derived per preset from the motor's free_speed_rad_s x
+> r/arm, capped by the universal 4.5 (robot.c
+> `mfs_yaw_rate_target_max`, child + composite sites). Measured after:
+> 26.9:1 peak 4.511 / end 4.323 (suite log, yaw_stability bands
+> unchanged); 13.7:1 unchanged (its ~5.2 ceiling is above the universal
+> cap). KP 6->12 measured -4.09 but cap-saturated (demand 17 > 12 N.m
+> cap) — rejected, no authority to buy there. The tire defect is
+> UNCHANGED: no roll-direction traction path exists in analytic mode,
+> wheels still scrub at near-zero spin in a steady pivot, and
+> `odometry_yaw` still prints [XFAIL][MECANUM-PIVOT] (98.8% over the
+> 0.7 s window). Ticket stays OPEN; the torque-budget/roll-traction
+> re-baseline below remains the actual fix.
 
 **Not fixed.** Recorded with its diagnosis because the obvious fixes make the
 drivetrain worse, and that is worth more than a bad patch.

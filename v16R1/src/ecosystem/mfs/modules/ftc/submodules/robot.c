@@ -767,6 +767,30 @@ int mfs_robot_build_composite (physics_world *world, ftc_robot *robot, float x, 
 #define MFS_YAW_RATE_MAX 4.5f
 #define MFS_YAW_RATE_KP 6.0f
 #define MFS_YAW_MOMENT_MAX 12.0f
+/* DESPOT-2026-12-20 [MECANUM-PIVOT bound]: the universal 4.5 rad/s target
+ * sat ABOVE the 26.9:1 kinematic ceiling (free wheel 23.35 rad/s x
+ * r 0.05 / arm 0.44 = 2.65 rad/s), so full-stick rotate equilibrated at
+ * -5.08 rad/s demanding yaw the wheels cannot kinematically produce
+ * (probe: wheels near-zero spin in steady pivot — scrubbing, not
+ * rolling; that part is the open tire defect, KNOWN_FAILURES
+ * MECANUM-PIVOT). The target now saturates at the per-preset ceiling
+ * derived from the motor's own free_speed_rad_s and the real stance:
+ * no target the tire could ever honor is requested. 13.7:1 ceiling
+ * (~5.2) stays above the universal cap and is unchanged. This bounds
+ * the symptom at the physics limit; it does not fix the tire and the
+ * ticket stays open. */
+static float mfs_yaw_rate_target_max (const ftc_robot *robot, float r_run) {
+    float cap = MFS_YAW_RATE_MAX;
+    if (robot && robot -> wheel_count > 0) {
+        float wf = fabsf (robot -> wheel_motors [0].free_speed_rad_s);
+        float arm = WHEEL_OFFSET_X + WHEEL_OFFSET_Z;
+        if (isfinite (wf) && wf > 0.0f && isfinite (r_run) && r_run > 0.0f && arm > 0.0f) {
+            float ceiling = wf * r_run / arm;
+            if (ceiling < cap) { cap = ceiling; }
+        }
+    }
+    return cap;
+}
 /* FIX-AUDIT 2026-11-09 [STALE-YAW-ARM]: was 0.24f — the pre-2026-10-12
  * wheel stance. The chiral wheel torques become roll-direction contact
  * forces whose yaw arm is the wheel x-offset ONLY, so a hardcoded 0.24
@@ -989,7 +1013,7 @@ static void ftc_robot_drive_composite (physics_world *world, ftc_robot *robot, f
                                          robot -> wheel_motors [0].command - robot -> wheel_motors [2].command);
                 /* Plant convention (pinned by drive_directions): rotate+
                  * drives -yaw, hence the sign flip on the target. */
-                float yaw_target = -rot_cmd * MFS_YAW_RATE_MAX;
+                float yaw_target = -rot_cmd * mfs_yaw_rate_target_max (robot, r_run);
                 float yaw_err = yaw_target - yaw_now;
                 float moment = MFS_YAW_RATE_KP * yaw_err;
                 if (moment > MFS_YAW_MOMENT_MAX) { moment = MFS_YAW_MOMENT_MAX; }
@@ -1475,7 +1499,7 @@ void ftc_robot_update (physics_world *world, ftc_robot *robot, float dt) {
                                              robot -> wheel_motors [0].command - robot -> wheel_motors [2].command);
                     /* Plant convention (pinned by drive_directions): rotate+
                      * drives -yaw, hence the sign flip on the target. */
-                    float yaw_target = -rot_cmd * MFS_YAW_RATE_MAX;
+                    float yaw_target = -rot_cmd * mfs_yaw_rate_target_max (robot, r_run);
                     float yaw_err = yaw_target - yaw_now;
                     float moment = MFS_YAW_RATE_KP * yaw_err;
                     if (moment > MFS_YAW_MOMENT_MAX) {
