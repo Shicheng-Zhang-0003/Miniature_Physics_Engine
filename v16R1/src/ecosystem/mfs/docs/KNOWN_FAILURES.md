@@ -1932,12 +1932,16 @@ findable with a standalone probe.
 > (roll force ~0.5 N, no-op), observer reaction feedforward (blinded
 > haul-load booking; phase B regressed to net regen), intra-tick
 > substepping (strafe tracking degraded 19% -> 45%), explicit motor
-> path and velocity servo (see experiments above). Composite robots
-> keep the scalar closure (parity gates green; composite pivot
-> odometry was already within its 60% band). `odometry_yaw` prints
-> no XFAIL; the sign gate and tank 60% magnitude gate stand. Full
-> suite 38/38. The elimination tables above remain the record of how
-> the diagnosis was reached.
+> path and velocity servo (see experiments above). `odometry_yaw`
+> prints no XFAIL; the sign gate and tank 60% magnitude gate stand.
+> Full suite 38/38. The elimination tables above remain the record of
+> how the diagnosis was reached.
+>
+> DESPOT-2026-12-21 composite mirror: the same regime-gated coupled
+> closure now runs in ftc_robot_drive_composite (robot.c, gain 1.0 —
+> composite law carries no transmission gain). Composite pivot dyaw
+> parity on composite_ab: -6.9010 -> -4.1845 (child -4.3341);
+> straight/strafe/half-fwd byte-identical (gate w=0 there).
 
 **Not fixed.** Recorded with its diagnosis because the obvious fixes make the
 drivetrain worse, and that is worth more than a bad patch.
