@@ -20,7 +20,7 @@ DL      = -ldl
 EPOXY   = $(shell pkg-config --libs epoxy 2>/dev/null)
 
 # Engine core objects (same proven list as mfs build_tests.sh CORE).
-CORE = $(SRC)/core/physics_world.c $(SRC)/core/physics_world_hull.c $(SRC)/core/physics_world_parallel.c $(SRC)/core/rigidbody.c \
+CORE = $(SRC)/core/physics_world.c $(SRC)/core/physics_world_hull.c $(SRC)/core/physics_world_parallel.c $(SRC)/core/physics_world_modules.c $(SRC)/core/rigidbody.c \
        $(SRC)/core/mpe_registry.c $(SRC)/core/mpe_loader.c \
        $(SRC)/core/mpe_diag.c $(SRC)/core/event_log.c \
        $(SRC)/core/det_math.c $(SRC)/core/mpe_primary.c \

@@ -282,7 +282,7 @@ int mpe_t_diag_naming (void) {
     static char report [16384];
     mpe_diag_render (report, sizeof (report), 200);
     const char *must_appear [] = {"E_NULL",   "E_ABI",  "E_NAME", "E_HOOK",       "E_TABLE",
-                                  "E_NOTFOUND", "E_EMPTY", "E_NOFILE", "physics_world.c:", "mpe_loader.c:"};
+                                  "E_NOTFOUND", "E_EMPTY", "E_NOFILE", "physics_world_modules.c:", "mpe_loader.c:"};
     for (size_t i = 0; i < sizeof (must_appear) / sizeof (must_appear [0]); i++)
         MPE_CHECK (&t, strstr (report, must_appear [i]) != NULL);
     /* strerror must be specific, never the old two-guess text. */

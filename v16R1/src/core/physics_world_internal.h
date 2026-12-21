@@ -27,4 +27,12 @@ void mpe_parallel_solve_sweep (physics_world *world, int manifold_count, float d
 void mpe_parallel_integrate (physics_world *world, float dt, const mpe_config_t *cfg,
                              unsigned char *joint_membership);
 
+bool a3_sanitize_plugin_manifold (collision_data *out, const rigidbody *a, const rigidbody *b);
+
+/* Live-world registry (physics_world_modules.c, slice 3): init/cleanup
+ * in physics_world.c register through these. */
+void live_world_add (physics_world *world);
+bool live_world_contains (const physics_world *world);
+void live_world_remove (physics_world *world);
+
 #endif /* MPE_PHYSICS_WORLD_INTERNAL_H */
