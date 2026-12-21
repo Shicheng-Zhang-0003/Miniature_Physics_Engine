@@ -288,7 +288,15 @@ int mfs_t_tank (void) {
          * still the absolute-spin law these baselines were measured under.
          * Keep the historical anchors so the opt-in cannot silently move
          * the vehicle calibration. */
-        MFS_CHECK_REL (t_ptr, heading, 2.8206f, 0.08f, "tank pivot heading (measured baseline)");
+        /* DESPOT-2026-12-21 (MOTOR-III banked reference): the observer
+         * reference is now the post-shaping delivered torque, so the
+         * phantom-load compensation that padded pivot torque is gone:
+         * heading 2.8206 -> 1.7009, translation 0.0713 -> 0.0436
+         * (deterministic, suite-wide check: teleop/odometry/strafe/
+         * yaw-sign/stall all still reference-pass). Re-anchored
+         * together per the MOTOR-III step-(c) plan; NOT a regression —
+         * the old values encoded observer error as drive torque. */
+        MFS_CHECK_REL (t_ptr, heading, 1.7009f, 0.08f, "tank pivot heading (measured baseline)");
         /* DESPOT-2026-10-20 CCD-TOI GRAVITY re-baseline: the sweep-clamped
          * ticks of the physics loop no longer double-count gravity (the
          * pre-touch window is banked in v_toi, the post-impulse flight is
@@ -331,7 +339,7 @@ int mfs_t_tank (void) {
          * This is a correction, not a regression. Verified a fixed point:
          * bit-identical disp/heading over three -O2 runs and under
          * -O1+ASan/UBSan (0.071349 / 2.8206 in all four). */
-        MFS_CHECK_REL (t_ptr, disp, 0.0713f, 0.20f, "tank pivot translation (measured baseline)");
+        MFS_CHECK_REL (t_ptr, disp, 0.0436f, 0.20f, "tank pivot translation (measured baseline)");
         if (t_ptr -> failures == 0) { printf ("[PASS] tank differential turn (disp=%.4f, heading=%.4f)\n", disp, heading); }
     } physics_world_cleanup (&w);
     free (robot);

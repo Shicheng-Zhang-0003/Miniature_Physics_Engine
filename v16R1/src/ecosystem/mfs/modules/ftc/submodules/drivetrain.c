@@ -452,7 +452,7 @@ static void drivetrain_mecanum_analytic (physics_world *world, ftc_robot *robot,
                 if (isfinite (Ja) && isfinite (Jr)) {
                     float fa_c = MFS_CLOSURE_GAIN * Ja / dt;
                     float fr_c = MFS_CLOSURE_GAIN * Jr / dt;
-                    fa_s = fa_s + w_rot * (fa_c - fa_s);
+                    fa_s = fa_s + (0.5f * w_rot) * (fa_c - fa_s); /* Ja blend halved: coupled-Ja lateral leak in pure rotation (drive_directions rot- vx 0.157 vs 0.15 gate, measured 2026-12-21) */
                     fr_s = w_rot * fr_c;
                     /* Roll viscous damping (measured 2026-12-21): pure
                      * impulse closure leaves a steady overspeed slip

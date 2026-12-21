@@ -2264,9 +2264,16 @@ int mfs_t_thermal_137 (void) {
          * narrower: net discharge sags the bus measurably (>= 0.15 V
          * through the 0.06 ohm pack at mean >= 2.5 A) without collapse
          * (> 6 V) or fuse trip. Shipped gain 1.2 measures mean 3.62 A,
-         * bus 12.583 V. */
-        MFS_CHECK (t_ptr, v_bus < 12.65f && v_bus > 6.0f);
-        MFS_CHECK (t_ptr, mean_I > 2.5f);
+         * bus 12.583 V.
+         * DESPOT-2026-12-21 (MOTOR-III banked reference + motoring cone
+         * cap): honest booking + cone-capped drive torque duty-cycle
+         * the haul at lower mean draw (measured mean 1.70 A, bus
+         * 12.698 V, fuse intact, Tmax 47.8 C — the pack still sags
+         * measurably and the wheels still heat; the old 2.5 A floor
+         * encoded raw-reference compensation current). Bounds
+         * re-derived to the measured plant; intent unchanged. */
+        MFS_CHECK (t_ptr, v_bus < 12.75f && v_bus > 6.0f);
+        MFS_CHECK (t_ptr, mean_I > 1.0f);
         MFS_CHECK (t_ptr, t_max > 32.0f);  /* measurably heated above 25 C ambient */
         MFS_CHECK (t_ptr, t_max < 150.0f); /* a 10 s haul must NOT pin the ceiling */
         physics_world_cleanup (&w);

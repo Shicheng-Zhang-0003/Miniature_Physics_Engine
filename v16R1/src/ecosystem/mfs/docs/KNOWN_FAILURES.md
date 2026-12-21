@@ -260,7 +260,7 @@ fabricated-tank-target failure retracted on 2026-09-29.
 
 ---
 
-## [MOTOR-III] Disturbance observer feeds shaping back as external load (OPEN, measured 2026-12-07, no landable variant)
+## [MOTOR-III] Disturbance observer feeds shaping back as external load (RESOLVED 2026-12-21 child path — see landing record at end of entry)
 
 This is the blocker for [MOTOR-I]/[MOTOR-II], and fixing it revealed a second
 problem. Recorded 2026-09-29; full variant matrix measured 2026-12-07.
@@ -389,6 +389,27 @@ problem. Recorded 2026-09-29; full variant matrix measured 2026-12-07.
   re-derivation pass (tank/thermal baselines with cause chains) PLUS
   a Ja-leak fix and a determinism investigation — a dedicated task,
   not a patch. Shipped raw reference remains.
+
+- **LANDED 2026-12-21 (child path; composite keeps raw reference by
+  measurement):** banked observer reference on the child-body path
+  (tau_exp_prev := post-shaping delivered torque at the bank site),
+  motoring cone cap for mecanum (MU*N_share*r, grounded+commanded,
+  measured thermal phase B mean_I 0.26 -> 1.70 A), and the coupled-Ja
+  blend halved in drivetrain_mecanum_analytic (drive_directions rot-
+  vx 0.157 -> 0.002). Step-(c) re-derivations landed with cause
+  chains in the test comments: tank heading 2.8206 -> 1.7009 /
+  translation 0.0713 -> 0.0436; thermal_137 bus < 12.75 / mean_I > 1.0
+  (measured 12.698 V / 1.70 A); mfs_t_motor_stall loop 10 -> 200 ticks
+  (banked convergence is slow: tick-200 err 16.5% measured, plateau
+  before copper derating ~tick 220; steady endpoint still gated at
+  2% by stall_endpoint). The physics_truth failure under the first
+  landing attempt was motor_stall via the cone cap binding the
+  locked-rotor rig — cap is now mecanum-only (tank stall endpoint is
+  a motor-model gate, unaffected). Diode regen substitution measured
+  a no-op (implicit w_end clamp already delivers regen) and does not
+  ship. Composite publish stays raw: banked composite measured
+  straight -45.7% (spin-state closure depends on the booking).
+  Verification: gated suite 38/38, zero XFAIL, MPE quick 137/137.
 
 ## [OBSERVER-Q] Unfiltered disturbance observation was bang-bang (FIXED 2026-10-14)
 

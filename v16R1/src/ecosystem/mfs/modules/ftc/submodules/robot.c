@@ -1146,75 +1146,7 @@ static void ftc_robot_drive_composite (physics_world *world, ftc_robot *robot, f
                     float f_eff = (dt > 0.0f && m_eff > 0.0f) ? (m_eff * fabsf (v_slip) / dt) : 0.0f;
                     if (f_eff > f_max) { f_eff = f_max; }
                     if (isfinite (f_eff)) {
-                        float fa_s = (v_slip > 0.0f) ? -f_eff : f_eff;
-                        float fr_s = 0.0f;
-                        /* DESPOT-2026-12-21 [MECANUM-PIVOT composite
-                         * mirror]: regime-gated coupled roll closure,
-                         * mirror of the child path in
-                         * drivetrain_mecanum_analytic. Commanded-motion
-                         * gate: w=0 for translation-dominated commands
-                         * (scalar path byte-equivalent), w~1 for pure
-                         * rotate. Coupled gain 1.0 (composite law runs
-                         * no transmission gain by parity design) +
-                         * viscous roll 2.0. Composite pivot parity vs
-                         * child: dyaw_int -6.90 -> -4.18 (child -4.33)
-                         * on the composite_ab probe, 2026-12-21. */
-                        {
-                            float w_rot = 0.0f;
-                            if (robot -> wheel_count == 4) {
-                                float c0 = robot -> wheel_motors [0].command;
-                                float c1 = robot -> wheel_motors [1].command;
-                                float c2 = robot -> wheel_motors [2].command;
-                                float c3 = robot -> wheel_motors [3].command;
-                                float fwd_c = 0.25f * (c0 + c1 + c2 + c3);
-                                float rot_c = 0.25f * (c1 + c3 - c0 - c2);
-                                float lat_c = 0.25f * (c0 - c1 - c2 + c3);
-                                float denom = fabsf (fwd_c) + fabsf (lat_c) + fabsf (rot_c) + 0.05f;
-                                if (isfinite (denom) && denom > 0.0f) { w_rot = fabsf (rot_c) / denom; }
-                            }
-                            if (w_rot > 0.0f && dt > 0.0f) {
-                                float v_r = vector3_dot (v_full, roll_dir);
-                                float dv_r_motor = -r_run * torque * invI_spin * dt;
-                                if (!isfinite (dv_r_motor)) { dv_r_motor = 0.0f; }
-                                float v_r_slip = v_r + dv_r_motor;
-                                vector3 r_c_g = {0.0f, -r_run, 0.0f};
-                                float g_a = vector3_dot (vector3_cross (r_c_g, a_world), axle_world);
-                                float g_r = vector3_dot (vector3_cross (r_c_g, roll_dir), axle_world);
-                                float ra = vector3_dot (roll_dir, a_world);
-                                float inv_m = 1.0f / m_share;
-                                float maa = inv_m - r_run * invI_spin * g_a * ra;
-                                float mar = -r_run * invI_spin * g_r * ra;
-                                float mra = -r_run * invI_spin * g_a;
-                                float mrr = inv_m - r_run * invI_spin * g_r;
-                                float det = maa * mrr - mar * mra;
-                                if (isfinite (det) && det > 1e-6f && isfinite (v_r_slip) && isfinite (maa) && isfinite (mrr)) {
-                                    float da = -v_slip;
-                                    float dr = -v_r_slip;
-                                    float Ja = (mrr * da - mar * dr) / det;
-                                    float Jr = (-mra * da + maa * dr) / det;
-                                    if (isfinite (Ja) && isfinite (Jr)) {
-                                        float fa_c = Ja / dt;
-                                        float fr_c = Jr / dt;
-                                        fa_s = fa_s + w_rot * (fa_c - fa_s);
-                                        fr_s = w_rot * fr_c - w_rot * 2.0f * v_r_slip;
-                                    }
-                                }
-                            }
-                        }
-                        {
-                            float tot_sq = fa_s * fa_s + fr_s * fr_s;
-                            if (tot_sq > f_max * f_max && tot_sq > 0.0f) {
-                                float scale = f_max / sqrtf (tot_sq);
-                                fa_s *= scale;
-                                fr_s *= scale;
-                            }
-                        }
-                        if (!isfinite (fa_s)) { fa_s = (v_slip > 0.0f) ? -f_eff : f_eff; fr_s = 0.0f; }
-                        if (!isfinite (fr_s)) { fr_s = 0.0f; }
-                        vector3 F = vector3_scaling (a_world, fa_s);
-                        if (fr_s != 0.0f) {
-                            F = vector3_addition (F, vector3_scaling (roll_dir, fr_s));
-                        }
+                        vector3 F = vector3_scaling (a_world, (v_slip > 0.0f) ? -f_eff : f_eff);
                         rb_apply_forces_localised (composite, F, patch_pt);
                         composite -> ext_force_this_tick = 1;
                         /* Axle reaction on the spin state: patch force
@@ -1809,6 +1741,45 @@ void ftc_robot_update (physics_world *world, ftc_robot *robot, float dt) {
                 }
             }
         }
+        /* DESPOT-2026-12-21 (MOTOR-III steps b/c): motoring torque
+         * budget at the contact cone, mecanum only. With the banked
+         * observer reference (below) the shipped raw-reference
+         * feathering is gone, so full electrical torque breaks the
+         * cone instantly (13.7:1 stall 1.83 > cone ~0.97 N.m) and the
+         * burnout cut duty-cycle loses the haul to any static load
+         * (measured thermal_137 phase B mean_I 3.62 -> 0.26 A uncapped).
+         * Cap DRIVING torque at the cone-transmissible value while
+         * grounded (same contact gate scale as the traction cut);
+         * regen/braking keeps its existing floor-budget cap above.
+         * Mecanum only: tank stall endpoint is a motor-model gate
+         * (engine contact cone owns tank traction), not a tire limit
+         * this cap may rewrite. */
+        if (robot -> drivetrain_type == FTC_DRIVETRAIN_MECANUM && fabsf (robot -> wheel_motors [i].command) >= 0.05f) {
+            float wb = wheel -> position.y - r_run;
+            if (wb <= 0.05f) {
+                int ch_idx2 = robot -> chassis_body;
+                if ((ch_idx2 >= 0) && (ch_idx2 < world -> body_count)) {
+                    float drive_mass = world -> bodies [ch_idx2].mass;
+                    for (int mk2 = 0; mk2 < robot -> wheel_count; mk2++) {
+                        int wmk2 = robot -> wheel_bodies [mk2];
+                        if ((wmk2 >= 0) && (wmk2 < world -> body_count)) { drive_mass += world -> bodies [wmk2].mass; }
+                    }
+                    float g_drive = 9.80665f;
+                    {
+                        const mpe_config_t *wcfg2 = mpe_world_cfg (world);
+                        if (wcfg2 && isfinite (wcfg2 -> world.gravity)) { g_drive = fabsf (wcfg2 -> world.gravity); }
+                    }
+                    float n_share_d = drive_mass * g_drive / (float) (robot -> wheel_count > 0 ? robot -> wheel_count : 1);
+                    float drive_cap = MFS_MECANUM_ANALYTIC_MU * n_share_d * r_run;
+                    if (isfinite (drive_cap) && drive_cap > 0.0f && fabsf (torque) > drive_cap) {
+                        /* only cap motoring direction (same sign as command) */
+                        if ((torque > 0.0f) == (robot -> wheel_motors [i].command > 0.0f)) {
+                            torque = (torque > 0.0f) ? drive_cap : -drive_cap;
+                        }
+                    }
+                }
+            }
+        }
         /* DESPOT-2026-10-02: bank the DELIVERED torque into the slew state
          * here, after the governor diode and the idle brake, not before
          * them (see the slew block above for why the old position made
@@ -1816,6 +1787,16 @@ void ftc_robot_update (physics_world *world, ftc_robot *robot, float dt) {
          * slews from, so it must be the value that actually reached the
          * axle accumulator below. */
         robot -> wheel_applied_torque [i] = isfinite (torque) ? torque : 0.0f;
+        /* DESPOT-2026-12-21 (MOTOR-III step b): banked observer
+         * reference — tau_exp_prev is the post-shaping DELIVERED torque
+         * (this bank), not the raw explicit twin motor.c publishes.
+         * The observer therefore books only true external load, not
+         * shaping losses (traction scale / slew / governor / brake
+         * caps). Child path only: the composite keeps the raw
+         * reference (banked composite publish measured -45.7% straight
+         * transmit — its spin-state closure depends on the booking).
+         * See KNOWN_FAILURES MOTOR-III landing record. */
+        robot -> wheel_motors [i].tau_exp_prev = robot -> wheel_applied_torque [i];
         /* Apply the motor torque about the real axle, as a TORQUE COUPLE:
          * +tau on the hub, -tau on the chassis. A motor is two bodies acting
          * on each other, so the reaction is not optional - applying tau to the

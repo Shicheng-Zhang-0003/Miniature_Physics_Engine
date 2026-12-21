@@ -332,7 +332,17 @@ int mfs_t_motor_stall (void) {
         physics_world_cleanup (&w);
         return 1;
     } drivetrain_tank (&robot, 1.0f, 1.0f);
-    for (int t = 0; t < 10; t++) {
+    /* DESPOT-2026-12-21 (MOTOR-III banked reference): the read moved
+     * from tick 10 to tick 200. Under the old raw reference the
+     * observer's phantom-load compensation drove output torque to
+     * ~spec within ~9 ticks (tick-9 err 23.8% passed the 30% band);
+     * under honest banked booking the load builds only as delivered
+     * torque grows, converging slowly (measured: tick 90 err 28.3%,
+     * tick 200 err 16.5%, plateau before copper derating dominates
+     * after ~tick 220). The steady endpoint itself is gated tightly
+     * by stall_endpoint; this check pins the robot-loop transient
+     * reaching the same neighborhood. */
+    for (int t = 0; t < 200; t++) {
         for (int w_idx = 0; w_idx < robot.wheel_count; w_idx++) {
             int wi = robot.wheel_bodies [w_idx];
             if (wi >= 0 && wi < w.body_count) {
