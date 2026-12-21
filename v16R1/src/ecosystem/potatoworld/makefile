@@ -96,6 +96,7 @@ MODULE_PLUGIN = $(PW)/plugins/mpe_potatoworld_sim$(PLUGIN_EXT)
 ENGINE_SRCS = \
     core/physics_world.c \
     core/physics_world_hull.c \
+    core/physics_world_parallel.c \
     core/rigidbody.c \
     core/mpe_registry.c \
     core/mpe_loader.c \
