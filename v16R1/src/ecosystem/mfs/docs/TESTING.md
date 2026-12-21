@@ -59,7 +59,7 @@ day; [DOCS-DRIFT] items are fixed in place. Historical status entries:
 | `mecanum` | strafe 180 ticks | strafe ≥ 0.30 m (MFS-STRAFE-F1 FIXED; was XFAIL) |
 | `release_settle` | fwd 180 + release 240 ticks | drive ≥ 0.5 m, then chassis < 0.1 m/s, wheels < 2 rad/s, axles < 3° (DESPOT-2026-10-04: locks the idle-observer storm + glide-equilibrium fixes) |
 | `tank` | differential turn 120 ticks | disp ≤ 0.3 m, yaw ≥ 0.1 rad |
-| `odometry` | fwd 180 + strafe 60 ticks | move > 0.2 m, odom error < 30% (fwd); strafe transmit ≥ 0.10 m + tracking ≤ 30% (MFS-STRAFE-F2 FIXED; was XFAIL, tripwire kept) |
+| `odometry` | fwd 180 + strafe 60 ticks | move > 0.2 m, odom error < 30% (fwd); strafe transmit ≥ 0.10 m + tracking ≤ 30% hard-gated (MFS-STRAFE-F2 closed 2026-12-20 at 19.2%; was XFAIL at 38.7%) |
 | `ftc_integration` | fwd + turn + strafe smoke | disp > 0.5 m, dy < 0.5 m, finite |
 | `ftc_hotload` | static vs `dlopen` fleet | spawn-refused-unattached, OOB NULL, **bitwise pose+odometry**, detach coast < 2.0 m, re-attach |
 | `module_1` | drive@30, shooter@50, stage+fire@80 | drive ≥ 0.5 m, shooter ≥ 3000 rpm, fired ≥ 1 |

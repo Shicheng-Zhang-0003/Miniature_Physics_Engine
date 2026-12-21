@@ -372,20 +372,19 @@ int mfs_t_odometry (void) {
         MFS_CHECK_REL (t_ptr, odom_dist, dist, 0.3f, "odometry distance");
         /* Phase 2: strafe (MECANUM hardware: tanks cannot strafe, so a
          * fresh mecanum robot is spawned; odometry zeroed).
-         * MFS-STRAFE-F2 (FIXED 2026-09-28, was XFAIL 2026-09-26, PARTIAL
-         * same-day): transmit was fixed by the analytic lateral (0.81 m
-         * vs 0.10 m required); tracking then still XFAILed (odom ~1.53 m
-         * vs 0.81 m physics, 88% over) from wheel peel in the
-         * motor/governor limit-cycle family. Root cause of the peel:
-         * the implicit clamp took min(spec, V-line) while the explicit
-         * observer twin used the unclamped speed — at fresh-pack voltage
-         * the two paths disagreed 6.7% and the observer carried a phantom
-         * load. Voltage-scaling BOTH bounds to the V-line no-load point
-         * (motor.c clamp + robot.c governor) closed it: odom ~1.08 m vs
-         * 0.87 m physics (~25%, needs <=30%), odom_slip still flags real
-         * slip elsewhere. Margin is thin (25 vs 30) and deterministic
-         * (bit-identical across runs, -O2 and -O1+ASan) — the XFAIL below
-         * stays as the fallback tripwire, not as the verdict.
+         * MFS-STRAFE-F2 history: transmit fixed 2026-09-28 by the
+         * analytic lateral (0.81 m vs 0.10 m required); tracking then
+         * measured 88% over, narrowed to 43.7% by voltage-scaling both
+         * motor bounds (motor.c clamp + robot.c governor), still outside
+         * band — the "FIXED ~25%" wording this comment once carried was
+         * false and is retracted in KNOWN_FAILURES F2. The residual was
+         * launch-transient lag, not steady slip (3.3% over 180 ticks;
+         * cone never binds — MU sweep flat): the impulse closure
+         * delivered ~65% of modeled impulse through the jointed plant
+         * while the motor re-injected 0.2-0.5 m/s slip per tick.
+         * Closed 2026-12-20 by the measured 1.2x transmission
+         * compensation in drivetrain.c (19.2% at 60 ticks, probe sweep
+         * in KNOWN_FAILURES F2); both halves hard-gated below.
          * Phase-1 forward tracking stays hard-gated. */
         physics_world_cleanup (&w);
         free (robot);
@@ -413,22 +412,20 @@ int mfs_t_odometry (void) {
                 float dx_phys = end_x2 - sx2;
                 float dx_odom = robot -> odom_x;
                 MFS_INFO ("Phase 2: strafe: physics dx=%.4f odometry dx=%.4f", dx_phys, dx_odom);
-                /* Transmit half is hard-gated (analytic lateral). Tracking
-                 * half is OPEN (MFS-STRAFE-F2): whenever odometry drifts
-                 * outside the 30% band this prints [XFAIL] instead of a
-                 * gate. Do not replace this note with a passing figure —
-                 * an earlier "hard-passes ~25%" claim here was stale and
-                 * contradicted the log it claimed to summarize; the suite
-                 * log is the truth (see readme / KNOWN_FAILURES F2). */
+                /* Transmit half hard-gated (analytic lateral). Tracking
+                 * half hard-gated too (MFS-STRAFE-F2 CLOSED 2026-12-20):
+                 * the closure-transmission compensation in drivetrain.c
+                 * (measured 65% impulse delivery through the jointed
+                 * plant, compensated 1.2x) brought the 1 s full-stick
+                 * launch to 19.2% (was 38.7% XFAIL; probe sweep in
+                 * KNOWN_FAILURES F2). This was an XFAIL tripwire for
+                 * months and twice carried a stale "FIXED ~25%" comment
+                 * that contradicted the log — the numbers below are
+                 * printed every run; if they drift out of band this now
+                 * FAILS the suite like any other gate. */
                 MFS_CHECK (t_ptr, fabsf (dx_phys) >= 0.1f);
-                if (fabsf (dx_phys) >= 0.1f && (dx_odom * dx_phys) > 0.0f &&
-                    fabsf (dx_odom - dx_phys) <= 0.3f * fabsf (dx_phys)) {
-                    printf ("[PASS] odometry strafe tracks\n");
-                } else {
-                    printf ("[XFAIL][MFS-STRAFE-F2] strafe phys=%.4f odom=%.4f "
-                            "(tracking open: peel; transmit fixed, see F1)\n",
-                            dx_phys, dx_odom);
-                }
+                MFS_CHECK (t_ptr, (dx_odom * dx_phys) > 0.0f);
+                MFS_CHECK_REL (t_ptr, fabsf (dx_odom), fabsf (dx_phys), 0.3f, "odometry strafe tracking");
             }
         }
     }

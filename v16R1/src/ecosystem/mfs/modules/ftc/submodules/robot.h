@@ -204,6 +204,12 @@ typedef struct {
  * prints [XFAIL][MFS-STRAFE-F2]. The change moved the error from 43.7% to
  * 31.8%; it did not close anything. Read the suite log, not this comment.
  *
+ * UPDATE 2026-12-20: F2 CLOSED by closure-transmission compensation in
+ * drivetrain.c (MFS_CLOSURE_GAIN 1.2x, measured ~65% impulse delivery
+ * through the jointed plant). The gate now measures 19.2% at full stick
+ * and is hard (no XFAIL branch). The v_ref measurements above remain
+ * valid history — v_ref was never the lever. See KNOWN_FAILURES F2.
+ *
  * ALSO MEASURED, so nobody re-attempts it: v_ref is NOT the cause of the
  * mecanum pivot runaway ([MECANUM-PIVOT]). A sweep of this constant, pivot
  * held for 300 ticks, chassis |omega_y| at the end:

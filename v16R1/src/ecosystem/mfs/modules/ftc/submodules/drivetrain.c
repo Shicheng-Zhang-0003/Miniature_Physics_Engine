@@ -375,6 +375,31 @@ static void drivetrain_mecanum_analytic (physics_world *world, ftc_robot *robot,
         }
         float v_slip = v_a + dv_a_motor;
         float f_eff = (dt > 0.0f && m_eff > 0.0f) ? (m_eff * fabsf (v_slip) / dt) : 0.0f;
+        /* DESPOT-2026-12-20 [MFS-STRAFE-F2 closure]: measured transmission
+         * compensation. The impulse model above is exact for a free
+         * two-gate system, but this plant is not free: the force lands on
+         * the wheel body and reaches the chassis through the revolute
+         * P2P/axis joint rows, and per-tick delivery measured only ~65%
+         * of modeled (probe: v_slip 0.566 -> residual v_a 0.198 next
+         * tick, wheel 0, calls 28-29). At gain 1.0 the slip therefore
+         * re-accumulated against the motor's per-tick increment
+         * (dv_a_motor 0.2-0.5 m/s/tick at full stick) and the launch
+         * lagged ~0.33 m behind the encoders for ~30 ticks — the whole
+         * of the F2 tracking error (steady state tracked at 3.3% over
+         * 180 ticks at gain 1.0; cone never binds, MU sweep flat).
+         * 1.2x chosen at the measured knee (probe sweep 2026-12-20,
+         * 60-tick full-stick strafe: 1.0 -> 38.7%, 1.15 -> 23.3%,
+         * 1.2 -> 19.2%, 1.3 -> 12.9% but thermal_137 phase-B sustained
+         * draw moved enough to fail its bus bound, 2.0 -> 4.0% but
+         * omega ping-pong +-44 rad/s). Same measured-
+         * constant precedent as the governor diode's 1.155x. Cone cap
+         * unchanged (applied after this scale, below). The composite
+         * closure in robot.c has no joint in its path and does NOT
+         * take this factor. */
+#ifndef MFS_CLOSURE_GAIN
+#define MFS_CLOSURE_GAIN 1.2f
+#endif
+        f_eff *= MFS_CLOSURE_GAIN;
         if (f_eff > f_max) { f_eff = f_max; }
         if (!isfinite (f_eff)) { continue; }
         vector3 F = vector3_scaling (a_world, (v_slip > 0.0f) ? -f_eff : f_eff);

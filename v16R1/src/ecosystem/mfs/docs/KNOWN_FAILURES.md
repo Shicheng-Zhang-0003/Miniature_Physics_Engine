@@ -79,7 +79,7 @@ silent passes. Measurements from the 2026-09-26 audit on this tree.
 - **Revert path:** `ftc_robot_set_mecanum_analytic_default(0)` before
   creation restores the articulated real-roller build (forensics).
 
-## [MFS-STRAFE-F2] Odometry strafe tracking (PARTIALLY FIXED — TRACKING IS STILL OPEN)
+## [MFS-STRAFE-F2] Odometry strafe tracking (RESOLVED 2026-12-20 — see closure note at end of entry)
 
 - **Transmit half FIXED (analytic lateral):** strafe physics reaches
   0.87 m in 1 s vs 0.10 m required; hard-gated. Confirmed still green.
@@ -110,6 +110,35 @@ silent passes. Measurements from the 2026-09-26 audit on this tree.
   them. Corrected here.
 - `odom_slip` still flags real slip elsewhere. Behaviour is deterministic
   (bit-identical across runs, -O2 and -O1+ASan, zero sanitizer errors).
+- **RESOLVED 2026-12-20 (closure-transmission compensation).** Per-tick
+  probe of the exact Phase-2 rig (60 ticks, cmd 1.0) showed the error is
+  launch-transient area, not steady slip: wheels reach governed speed
+  (~24.4 rad/s) by tick ~14 while the chassis lags; ~92% of the 0.328 m
+  excess accumulates in ticks 0-30, steady tracking is 3.3% over 180
+  ticks, and the Coulomb cone never binds (MU 0.45/0.9/1.8 -> 41.0/
+  38.7/38.7%). Instrumenting the closure (drivetrain.c) found why: the
+  impulse model delivers only ~65% of its modeled slip correction per
+  tick through the jointed plant (v_slip 0.566 -> residual v_a 0.198
+  next tick) while the motor re-injects 0.2-0.5 m/s of slip per tick
+  (dv_a_motor), so slip decayed with a ~16-tick time constant and the
+  encoders integrated a full launch ahead of the chassis. Fix: 1.2x
+  measured transmission compensation on f_eff in the child-body
+  analytic closure (`MFS_CLOSURE_GAIN`, drivetrain.c; same measured-
+  constant precedent as the governor diode's 1.155x; composite closure
+  in robot.c has no joint in its path and is unchanged). Probe sweep
+  (60-tick cmd 1.0): 1.0 -> 38.7%, 1.15 -> 23.3%, 1.2 -> 19.2%,
+  1.3 -> 12.9%, 2.0 -> 4.0% with omega ping-pong +-44 rad/s (rejected).
+  Shipped 1.2: suite Phase 2 measures phys -0.9878 / odom -1.1779
+  (19.2%), hard-gated in `mfs_t_odometry` (XFAIL branch removed), full
+  suite 38/38. Collateral, measured and gated honestly:
+  `thermal_137` phase B bus check sampled the final tick only and was
+  limit-cycle-phase dependent (final-tick -0.84 A at gain 1.2 vs
+  +9.11 A at gain 1.0 under the same sustained haul; sustained means
+  3.62 A / 1.56 A) — the check now gates sustained mean current
+  (bus < 12.65 V && mean_I > 2.5 A, no fuse trip), the quantity the
+  pack model actually consumes. Residual launch awareness unchanged:
+  `odom_slip` still flags the first ~30 ticks at full stick, correctly
+  reporting that the encoders are ahead of the chassis during breakaway.
 
 ## Solver mathematics: why GS could not converge the 5-link chain
 

@@ -349,6 +349,15 @@ physics_world_detach_module(world, "ftc-fleet");
   both bounds to the V-line no-load point narrowed it but did not close it.
   The XFAIL branch stays as a
   fallback tripwire. `odom_slip` still flags real slip elsewhere.
+  **Update 2026-12-20: F2 tracking CLOSED.** Per-tick probing showed the
+  residual was launch-transient lag (steady-state tracking 3.3% over 180
+  ticks; cone never binds): the analytic impulse closure delivered only
+  ~65% of modeled impulse through the jointed plant while the motor
+  re-injected slip every tick. A measured 1.2x transmission compensation
+  (`MFS_CLOSURE_GAIN`, drivetrain.c) brings the 60-tick full-stick gate
+  to 19.2% — now hard-gated, no XFAIL branch. Full sweep and the
+  `thermal_137` bus-check correction (final-tick sample → sustained
+  mean) are in `docs/KNOWN_FAILURES.md` → `[MFS-STRAFE-F2]`.
   The articulated 5-link ground->roller->bearing->hub chain does not
   converge in the GS solver (0.03–0.17 m chaotic across 64–512
   iterations; solver mathematics in KNOWN_FAILURES.md); the rail-ellipse
