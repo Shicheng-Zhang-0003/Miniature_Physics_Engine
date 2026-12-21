@@ -82,14 +82,31 @@ void config_menu_key_press (int key_number) {
         } else if (key_number == 9) {
             config_menu_level = 1;
         } else if (key_number == 0) {
-            config_menu_level = 1;
+            config_menu_level = 3;
+        } config_menu_selected_param = -1;
+    } else if (config_menu_level == 3) {
+        /* Page 3 (DESPOT-2026-12-21): categories appended after the
+         * original two pages filled (cat_composite, cat_mfs) — without
+         * this page composite.max_parts / composite.hull / the MFS
+         * adoption toggle were unreachable from the GUI (REMAINING_WORK).
+         * 1-2 categories, 9 back, 0 back. (6 = close, handled above.) */
+        if (key_number == 1) {
+            config_menu_active_category = cat_composite;
+            config_menu_level = 10 + cat_composite;
+        } else if (key_number == 2) {
+            config_menu_active_category = cat_mfs;
+            config_menu_level = 10 + cat_mfs;
+        } else if (key_number == 9) {
+            config_menu_level = 2;
+        } else if (key_number == 0) {
+            config_menu_level = 2;
         } config_menu_selected_param = -1;
     } else if (config_menu_level >= 10) {
         /* Param list: number selects a param to edit, 0 = back. */
         int category = config_menu_level - 10;
         size_t param_count = mpe_config_count_by_category ((param_category) category);
         if ((key_number >= 1) && ((size_t) key_number <= param_count)) { config_menu_selected_param = key_number - 1; } else if (key_number == 0) {
-            config_menu_level = (category <= cat_boundary) ? 1 : 2;
+            config_menu_level = (category <= cat_boundary) ? 1 : ((category <= cat_ui) ? 2 : 3);
             config_menu_active_category = -1;
             config_menu_selected_param = -1;
         }
@@ -155,11 +172,20 @@ void config_menu_render (char *buffer, size_t buffer_size) {
                   "7: Save Config\n"
                   "8: Reset Defaults\n"
                   "9: Back\n"
-                  "0: Back\n"
+                  "0: More...\n"
                   "6: Close",
                   mpe_config_count_by_category (cat_spawner), mpe_config_count_by_category (cat_body_defaults),
                   mpe_config_count_by_category (cat_camera), mpe_config_count_by_category (cat_render),
                   mpe_config_count_by_category (cat_ui));
+    } else if (config_menu_level == 3) {
+        snprintf (buffer, buffer_size,
+                  "-- Config Menu (Page 3) --\n"
+                  "1: Composite (%zu)\n"
+                  "2: MFS (%zu)\n"
+                  "9: Back\n"
+                  "0: Back\n"
+                  "6: Close",
+                  mpe_config_count_by_category (cat_composite), mpe_config_count_by_category (cat_mfs));
     } else if (config_menu_level >= 10) {
         int category = config_menu_level - 10;
         static const mpe_param *category_params [64];
