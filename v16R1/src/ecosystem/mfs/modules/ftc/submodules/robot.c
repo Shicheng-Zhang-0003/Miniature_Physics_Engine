@@ -764,10 +764,14 @@ int mfs_robot_build_composite (physics_world *world, ftc_robot *robot, float x, 
  * only: tank pivot is a steel-tyre differential that already has full engine
  * hub friction and a calibrated response; the controller is applied only
  * where the analytic roller contact under-damps yaw (see the gate below). */
-#define MFS_YAW_RATE_MAX 4.5f
+/* 3.2 (was 4.5): measured sustained-yaw equilibrium under the
+ * 2026-12-21 gated coupled closure sits at 1.8-2.2 rad/s; a 4.5 target
+ * overdrives wheels into overspeed slip (odometry over-read). The
+ * per-preset ceiling derivation below still applies (26.9: 2.65). */
+#define MFS_YAW_RATE_MAX 3.2f
 #define MFS_YAW_RATE_KP 6.0f
 #define MFS_YAW_MOMENT_MAX 12.0f
-/* DESPOT-2026-12-20 [MECANUM-PIVOT bound]: the universal 4.5 rad/s target
+/* DESPOT-2026-12-20 [MECANUM-PIVOT bound]: the universal yaw-rate target
  * sat ABOVE the 26.9:1 kinematic ceiling (free wheel 23.35 rad/s x
  * r 0.05 / arm 0.44 = 2.65 rad/s), so full-stick rotate equilibrated at
  * -5.08 rad/s demanding yaw the wheels cannot kinematically produce
@@ -775,10 +779,11 @@ int mfs_robot_build_composite (physics_world *world, ftc_robot *robot, float x, 
  * rolling; that part is the open tire defect, KNOWN_FAILURES
  * MECANUM-PIVOT). The target now saturates at the per-preset ceiling
  * derived from the motor's own free_speed_rad_s and the real stance:
- * no target the tire could ever honor is requested. 13.7:1 ceiling
- * (~5.2) stays above the universal cap and is unchanged. This bounds
- * the symptom at the physics limit; it does not fix the tire and the
- * ticket stays open. */
+ * no target the tire could ever honor is requested. (2026-12-21: the
+ * gated coupled closure in drivetrain.c resolved the underlying
+ * scrub state — wheels roll in a pivot, odometry tracks — so this
+ * bound is now a backstop, and the universal cap dropped to 3.2 per
+ * the measured equilibrium above. See KNOWN_FAILURES MECANUM-PIVOT.) */
 static float mfs_yaw_rate_target_max (const ftc_robot *robot, float r_run) {
     float cap = MFS_YAW_RATE_MAX;
     if (robot && robot -> wheel_count > 0) {

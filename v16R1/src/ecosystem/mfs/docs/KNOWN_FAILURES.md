@@ -1831,7 +1831,7 @@ linking `mfs_internal.c` into the suite — **it had never been linked into the
 suite at all**, so the file had zero test coverage and its defect was only
 findable with a standalone probe.
 
-## [MECANUM-PIVOT] Mecanum pivot yaw runs ~3.5x past the kinematic ceiling (OPEN, pre-existing)
+## [MECANUM-PIVOT] Mecanum pivot yaw runs ~3.5x past the kinematic ceiling (RESOLVED 2026-12-21 — see resolution note at end of entry)
 
 > DESPOT-2026-10-14 status note: the DRIVER-VISIBLE runaway is now bounded
 > (yaw governor + active damper in `ftc_robot_update`, gamepad expo; sustained
@@ -1886,6 +1886,32 @@ findable with a standalone probe.
 > unit) and/or a two-DOF wheel+roller analytic model, both full
 > re-baseline tasks. Do not re-attempt the falsified levers above
 > without new evidence.
+>
+> DESPOT-2026-12-21 RESOLUTION (regime-gated coupled closure): the
+> scalar axle closure is kept byte-equivalent for translation-
+> dominated commands and blends by commanded rotational dominance
+> (mixer-inverse share) into the coupled 2-D impulse solve (axle+roll
+> through the shared spin gate, elliptical cone) plus a viscous roll
+> term (2.0 N*s/m, measured knee: 3+ re-raises equilibrium, 8
+> oscillates). Yaw-rate target cap lowered 4.5 -> 3.2 (per-preset
+> ceiling derivation unchanged). Measured on the odometry_yaw rig:
+> window err 98.8% -> 15.3% (26.9:1) / 97.3% -> 19.9% (13.7:1);
+> sustained yaw -4.32 -> -2.21 rad/s (peak 2.33, ceiling 2.65) and
+> -4.70 -> -1.92 (peak 2.81); wheels roll at kinematic speeds in
+> steady pivot instead of scrubbing at ~0. Strafe byte-preserved
+> (Phase 2 identical numbers; gate w=0 there by construction);
+> thermal_137 phase B byte-preserved (shipped cap assignment kept on
+> the scalar path — a scale-multiply cap flipped the chaotic dyno).
+> Hybrid components tried and dropped with data: roller-DOF state
+> (roll force ~0.5 N, no-op), observer reaction feedforward (blinded
+> haul-load booking; phase B regressed to net regen), intra-tick
+> substepping (strafe tracking degraded 19% -> 45%), explicit motor
+> path and velocity servo (see experiments above). Composite robots
+> keep the scalar closure (parity gates green; composite pivot
+> odometry was already within its 60% band). `odometry_yaw` prints
+> no XFAIL; the sign gate and tank 60% magnitude gate stand. Full
+> suite 38/38. The elimination tables above remain the record of how
+> the diagnosis was reached.
 
 **Not fixed.** Recorded with its diagnosis because the obvious fixes make the
 drivetrain worse, and that is worth more than a bad patch.
