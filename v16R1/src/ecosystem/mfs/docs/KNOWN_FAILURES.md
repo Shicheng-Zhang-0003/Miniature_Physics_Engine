@@ -364,6 +364,32 @@ problem. Recorded 2026-09-29; full variant matrix measured 2026-12-07.
   it is wrong by definition and right by measurement, and the gated suite
   (38/38) passes with it.
 
+- **2026-12-21 sandbox landing attempt (all variants measured, none
+  landed; series preserved in /tmp/opencode/motorfix/ +
+  /tmp/opencode/pivotfix/):** (a) diode regen substitution alone is a
+  no-op on the composite_ab probe (the implicit w_end clamp already
+  delivers regen at overspeed; the diode site rarely binds). (b) Banked
+  reference on BOTH paths reproduces the matrix collapse exactly
+  (composite straight 2.0268 -> 1.1010). Banked CHILD-ONLY (the cell
+  missing above): composite parity byte-identical, child straight
+  -7.0%, strafe -1%; plug-in suite 34/38 — tank heading 2.82 -> 1.70 /
+  translation 0.0713 -> 0.0436 (observer compensation removed),
+  thermal_137 phase B mean_I 3.62 -> 0.26 A (honest torque breaks the
+  cone at launch, cut duty-cycle loses the haul to the 50 N brake),
+  odometry_yaw sign gates fail on measurement wrap aliasing (test bug
+  exposed by rolling wheels; fixed in the test, tank-branch pattern,
+  landed separately). (b)+(c) attempt with motoring cone cap
+  (ticket's torque budget, grounded+commanded only): thermal mean_I
+  recovers only to 1.70 A (still < 2.5 gate), tank heading 1.80,
+  drive_directions rot- vx 0.157 vs 0.15 structural gate (coupled
+  Ja leak in pure rotation), physics_truth det-fallback counter trips
+  (determinism contract break, subtest unidentified). Scalar-Ja +
+  gated-coupled-Jr variant: pivot window err worse (79-117%).
+  Conclusion unchanged: landing (b) requires the full step-(c)
+  re-derivation pass (tank/thermal baselines with cause chains) PLUS
+  a Ja-leak fix and a determinism investigation — a dedicated task,
+  not a patch. Shipped raw reference remains.
+
 ## [OBSERVER-Q] Unfiltered disturbance observation was bang-bang (FIXED 2026-10-14)
 
 **Defect:** `motor_observe()` published raw 60 Hz differencing

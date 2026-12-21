@@ -958,6 +958,21 @@ static int mfs_yaw_case (mfs_test_t *t_ptr, ftc_drivetrain_type ty, float la, fl
             if (ch)
                 truth += ch -> angular_velocity.y * dt;
         } float odom = robot -> odom_theta - o0;
+        /* DESPOT-2026-12-21 (test bug, same class as the tank branch
+         * below): odom_theta is wrapped to [-pi,pi] every tick, so a
+         * raw end-minus-start delta aliases by 2pi whenever the window
+         * crosses the boundary. Mecanum odometry barely moved while
+         * the pivot scrubbed, hiding this; with rolling wheels it
+         * crosses routinely (sign flip + 450% err reading, not physics).
+         * Take the wrapped delta, mirroring the tank branch. */
+        {
+            const float pi = 3.14159265358979323846f;
+            const float two_pi = 6.28318530717958647692f;
+            float wd = fmodf (odom + pi, two_pi);
+            if (wd < 0.0f)
+                wd += two_pi;
+            odom = wd - pi;
+        }
         MFS_INFO ("%s: true=%+.4f rad odom=%+.4f rad  (%.1f s window)", label, truth, odom,
                   (float) win * dt);
         /* SIGN: the load-bearing gate. Zero-on-both-sides is not a failure of
