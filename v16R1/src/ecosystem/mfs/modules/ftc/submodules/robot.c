@@ -1127,23 +1127,33 @@ static void ftc_robot_drive_composite (physics_world *world, ftc_robot *robot, f
                     /* Series mass: composite translation chain + spin — the
                      * child's exact formula (1/m_share + r^2/I_spin). Kept
                      * identical deliberately: the composite must run the
-                     * SAME closure law as the child, and it does (A/B
-                     * measured: straight +0.8%, pivot +4%, strafe -6.5%).
-                     * A proj^2-corrected spin term ((r*proj)^2/I, the exact
-                     * series mass along the roller axis) was built and
-                     * measured and REJECTED: it closes slip so tightly that
-                     * the traction cut never engages, and the composite
-                     * over-delivers vs the child by ~2x (straight +107%),
-                     * because the child's own loop dynamics — its closure
-                     * force acting on a 0.2 kg jointed wheel — leave residual
-                     * slip that cycles the cut during launches. Matching the
-                     * law, not "improving" one side of an A/B pair, is the
-                     * parity contract. Residual known divergence: half-fwd
-                     * launch delivery -24% (cut cycling at 0.15 vs the
-                     * child's 0.15-0.35 oscillation); steady state at full
-                     * command is at parity. */
+                     * SAME closure law as the child. A proj^2-corrected
+                     * spin term ((r*proj)^2/I, the exact series mass along
+                     * the roller axis) was built and measured and REJECTED:
+                     * it closes slip so tightly that the traction cut never
+                     * engages, and the composite over-delivers vs the child
+                     * by ~2x (straight +107%), because the child's own loop
+                     * dynamics — its closure force acting on a 0.2 kg
+                     * jointed wheel — leave residual slip that cycles the
+                     * cut during launches. Matching the law, not "improving"
+                     * one side of an A/B pair, is the parity contract.
+                     *
+                     * Banked-reference parity (2026-12-22): the same shared
+                     * MFS_CLOSURE_GAIN 1.2 as the child path, applied to the
+                     * scalar and coupled branches, plus the engine rolling
+                     * spin-damping mirror at the spin integrate below.
+                     * Measured composite vs child on composite_ab_probe:
+                     * straight 2.2368 vs 2.2604 (-1.0%), strafe -3.9363 vs
+                     * -3.9991 (-1.6%), pivot dyaw -4.0036 vs -4.1331 (-3.1%),
+                     * half-fwd 1.7718 vs 1.7702 (+0.1%). Banked composite
+                     * without gain/damping measured 1.1010 straight (-45.7%
+                     * against the 2026-12-07 child 2.0268): the honest
+                     * reference removed the observer's compensation, and the
+                     * composite spin state lacked both the child's gain and
+                     * its contact-side rolling damping. */
                     float m_eff = 1.0f / (1.0f / m_share + r_run * r_run * invI_spin);
                     float f_eff = (dt > 0.0f && m_eff > 0.0f) ? (m_eff * fabsf (v_slip) / dt) : 0.0f;
+                    f_eff *= MFS_CLOSURE_GAIN;
                     if (f_eff > f_max) { f_eff = f_max; }
                     if (isfinite (f_eff)) {
                         float fa_s = (v_slip > 0.0f) ? -f_eff : f_eff;
@@ -1154,16 +1164,15 @@ static void ftc_robot_drive_composite (physics_world *world, ftc_robot *robot, f
                          * drivetrain_mecanum_analytic. Commanded-motion
                          * gate: w=0 for translation-dominated commands
                          * (scalar path byte-equivalent), w~1 for pure
-                         * rotate. Coupled gain 1.0 (composite law runs
-                         * no transmission gain by parity design) +
-                         * viscous roll 2.0. Restored after the MOTOR-III
-                         * landing (9fb1e64) accidentally replaced
-                         * robot.c with a pre-mirror sandbox copy: pivot
-                         * dyaw_int had regressed to -6.9010. Now mirrors
-                         * the child's halved Ja blend (0.5*w_rot): pivot
-                         * dyaw_int -4.1069 vs child -4.1331 on the
-                         * composite_ab probe, straight/strafe byte-
-                         * identical to shipped (2026-12-21). */
+                         * rotate. Coupled gain MFS_CLOSURE_GAIN 1.2 (same
+                         * as the child coupled branch) + viscous roll 2.0.
+                         * Restored after the MOTOR-III landing (9fb1e64)
+                         * accidentally replaced robot.c with a pre-mirror
+                         * sandbox copy: pivot dyaw_int had regressed to
+                         * -6.9010. Mirrors the child's halved Ja blend
+                         * (0.5*w_rot): pivot dyaw_int -4.0036 vs child
+                         * -4.1331 on composite_ab_probe with the banked
+                         * composite reference (2026-12-22). */
                         {
                             float w_rot = 0.0f;
                             if (robot -> wheel_count == 4) {
@@ -1198,8 +1207,8 @@ static void ftc_robot_drive_composite (physics_world *world, ftc_robot *robot, f
                                     float Ja = (mrr * da - mar * dr) / det;
                                     float Jr = (-mra * da + maa * dr) / det;
                                     if (isfinite (Ja) && isfinite (Jr)) {
-                                        float fa_c = Ja / dt;
-                                        float fr_c = Jr / dt;
+                                        float fa_c = MFS_CLOSURE_GAIN * Ja / dt;
+                                        float fr_c = MFS_CLOSURE_GAIN * Jr / dt;
                                         fa_s = fa_s + (0.5f * w_rot) * (fa_c - fa_s); /* halved Ja blend: mirrors the child's coupled-Ja lateral-leak fix (drive_directions rot- vx 0.157 -> 0.002), measured 2026-12-21 */
                                         fr_s = w_rot * fr_c - w_rot * 2.0f * v_r_slip;
                                     }
@@ -1238,8 +1247,45 @@ static void ftc_robot_drive_composite (physics_world *world, ftc_robot *robot, f
          * rolling resistance. The child's wheel body integrates the same
          * set through the engine (hub friction is zeroed when driven, and
          * normal contact impulses through the patch carry no axle
-         * component, so nothing solver-side is missing here). */
-        robot -> composite_wheel_spin [i] = wheel_speed + dt * (tau_spin + tau_closure_axle + tau_rr) / axle_inertia;
+         * component). What the child ALSO receives for free from the
+         * engine is collision_apply_rolling_resistance's absolute-spin
+         * damping at every contact manifold holding its wheel body: two
+         * floor patch contacts at the axle ends (lever r_floor) and the
+         * internal hub/chassis contact (lever r_hub, dynamic-pair share
+         * inv_m_wheel/(inv_m_wheel+inv_m_chassis)). That is
+         * rolling_mu * normal_force * lever * dt / I per contact, capped
+         * at |spin|, applied after the solver step (fixed in the engine,
+         * not tunable). The composite spin state is not a rigid body, so
+         * the same damping is mirrored here from the static per-wheel
+         * load; measured child extra spin loss from the engine step
+         * 2.94-3.93 rad/s over launch ticks 1-4 (3.93 on tick 1) against
+         * 3.36 from this mirror. Without it the banked composite spin
+         * stays above the cut release and the launch loses ~46% of
+         * displacement. */
+        {
+            float w_new = wheel_speed + dt * (tau_spin + tau_closure_axle + tau_rr) / axle_inertia;
+            float c_rr_e = cfg -> world.rolling_resistance_coeff;
+            if (grounded && c_rr_e > 0.0f && isfinite (c_rr_e) && isfinite (w_new) && w_new != 0.0f) {
+                float r_floor = sqrtf (r_run * r_run + WHEEL_HALF_WIDTH * WHEEL_HALF_WIDTH);
+                float dx_hub = WHEEL_OFFSET_X - CHASSIS_HALF_X;
+                float dy_hub = fabsf (WHEEL_Y_OFFSET) - CHASSIS_HALF_Y + WHEEL_PRELOAD;
+                float r_hub = sqrtf (dx_hub * dx_hub + dy_hub * dy_hub);
+                float inv_m_wheel = 1.0f / WHEEL_MASS;
+                float inv_m_chassis = 1.0f / CHASSIS_MASS;
+                float hub_share = inv_m_wheel / (inv_m_wheel + inv_m_chassis);
+                float dw_rr = c_rr_e * n_share * (r_floor + r_hub * hub_share) * dt / axle_inertia;
+                if (dw_rr > fabsf (w_new)) { dw_rr = fabsf (w_new); }
+                w_new -= (w_new > 0.0f) ? dw_rr : -dw_rr;
+            }
+            robot -> composite_wheel_spin [i] = w_new;
+        }
+        /* MOTOR-III step (b) on the composite path: the observer reference
+         * is the post-shaping DELIVERED torque banked above, not the raw
+         * explicit twin motor_update_load republishes. Same banked
+         * reference as the child path (DESPOT-2026-12-21); banked composite
+         * parity measured 2026-12-22 with the gain + rolling-spin mirror
+         * above (see KNOWN_FAILURES MOTOR-III landing record). */
+        robot -> wheel_motors [i].tau_exp_prev = robot -> wheel_applied_torque [i];
     }
     /* Keep the composite awake so banked forces integrate this tick. */
     rigidbody_wake (composite);
@@ -1865,10 +1911,10 @@ void ftc_robot_update (physics_world *world, ftc_robot *robot, float dt) {
          * (this bank), not the raw explicit twin motor.c publishes.
          * The observer therefore books only true external load, not
          * shaping losses (traction scale / slew / governor / brake
-         * caps). Child path only: the composite keeps the raw
-         * reference (banked composite publish measured -45.7% straight
-         * transmit — its spin-state closure depends on the booking).
-         * See KNOWN_FAILURES MOTOR-III landing record. */
+         * caps). The composite path now uses the same banked reference
+         * (2026-12-22) with its matching closure gain and rolling-spin
+         * damping mirror in ftc_robot_drive_composite: see
+         * KNOWN_FAILURES MOTOR-III landing record. */
         robot -> wheel_motors [i].tau_exp_prev = robot -> wheel_applied_torque [i];
         /* Apply the motor torque about the real axle, as a TORQUE COUPLE:
          * +tau on the hub, -tau on the chassis. A motor is two bodies acting

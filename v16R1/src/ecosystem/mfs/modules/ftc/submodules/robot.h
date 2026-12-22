@@ -224,6 +224,13 @@ typedef struct {
 #ifndef MFS_MECANUM_ANALYTIC_VREF
 #define MFS_MECANUM_ANALYTIC_VREF 0.005f
 #endif
+/* Shared mecanum closure gain: the child path's transmission compensation
+ * (drivetrain.c, measured 2026-12-20) and the composite path's mirror of
+ * the same measured loop (robot.c, banked-reference parity 2026-12-22).
+ * Kept in one place so the two closure laws cannot drift apart. */
+#ifndef MFS_CLOSURE_GAIN
+#define MFS_CLOSURE_GAIN 1.2f
+#endif
 /* Default: ON for mecanum builds, OFF for tank (plain cylinders). */
 #define MFS_MECANUM_ANALYTIC_DEFAULT 1
 /* Forensics/revert switch for the analytic lateral (creation default ON;

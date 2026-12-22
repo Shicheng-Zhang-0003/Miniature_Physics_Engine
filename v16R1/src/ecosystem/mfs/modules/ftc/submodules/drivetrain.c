@@ -402,11 +402,11 @@ static void drivetrain_mecanum_analytic (physics_world *world, ftc_robot *robot,
          * omega ping-pong +-44 rad/s). Same measured-
          * constant precedent as the governor diode's 1.155x. Cone cap
          * unchanged (applied after this scale, below). The composite
-         * closure in robot.c has no joint in its path and does NOT
-         * take this factor. */
-#ifndef MFS_CLOSURE_GAIN
-#define MFS_CLOSURE_GAIN 1.2f
-#endif
+         * closure in robot.c mirrors the same gain on its scalar and
+         * coupled branches (banked-reference parity 2026-12-22: the
+         * child's measured closed-loop spin decay is gain 1.2 plus the
+         * engine's absolute-spin rolling damping, which the composite
+         * spin state has to mirror explicitly). */
         f_eff *= MFS_CLOSURE_GAIN;
         if (f_eff > f_max) { f_eff = f_max; } /* shipped cap semantics (byte-equivalent at w_rot=0) */
         if (!isfinite (f_eff)) { continue; }

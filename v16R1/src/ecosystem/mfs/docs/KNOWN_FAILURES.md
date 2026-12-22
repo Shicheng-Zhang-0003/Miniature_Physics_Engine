@@ -260,7 +260,7 @@ fabricated-tank-target failure retracted on 2026-09-29.
 
 ---
 
-## [MOTOR-III] Disturbance observer feeds shaping back as external load (RESOLVED 2026-12-21 child path — see landing record at end of entry)
+## [MOTOR-III] Disturbance observer feeds shaping back as external load (RESOLVED 2026-12-22 — child 2026-12-21 + composite 2026-12-22; see landing records at end of entry)
 
 This is the blocker for [MOTOR-I]/[MOTOR-II], and fixing it revealed a second
 problem. Recorded 2026-09-29; full variant matrix measured 2026-12-07.
@@ -390,8 +390,8 @@ problem. Recorded 2026-09-29; full variant matrix measured 2026-12-07.
   a Ja-leak fix and a determinism investigation — a dedicated task,
   not a patch. Shipped raw reference remains.
 
-- **LANDED 2026-12-21 (child path; composite keeps raw reference by
-  measurement):** banked observer reference on the child-body path
+- **LANDED 2026-12-21 (child path; composite kept raw reference at
+  this landing, completed 2026-12-22 below):** banked observer reference on the child-body path
   (tau_exp_prev := post-shaping delivered torque at the bank site),
   motoring cone cap for mecanum (MU*N_share*r, grounded+commanded,
   measured thermal phase B mean_I 0.26 -> 1.70 A), and the coupled-Ja
@@ -407,9 +407,48 @@ problem. Recorded 2026-09-29; full variant matrix measured 2026-12-07.
   locked-rotor rig — cap is now mecanum-only (tank stall endpoint is
   a motor-model gate, unaffected). Diode regen substitution measured
   a no-op (implicit w_end clamp already delivers regen) and does not
-  ship. Composite publish stays raw: banked composite measured
+  ship. At that landing composite publish stayed raw (superseded by
+  the 2026-12-22 composite half below): banked composite alone measured
   straight -45.7% (spin-state closure depends on the booking).
   Verification: gated suite 38/38, zero XFAIL, MPE quick 137/137.
+
+- **LANDED 2026-12-22 (composite half; banked reference + closure
+  parity):** the composite path now publishes the banked (post-shaping)
+  delivered torque (`tau_exp_prev = wheel_applied_torque` at the composite
+  bank site), same MOTOR-III step (b) as the child path. Two measured
+  mirror fixes restore parity with the child under the honest booking:
+  (1) `MFS_CLOSURE_GAIN` (1.2x, now shared in `robot.h`) multiplies the
+  composite scalar and coupled closure branches exactly as on the child;
+  (2) the composite spin state mirrors the engine's
+  `collision_apply_rolling_resistance` absolute-spin damping that child
+  wheel bodies receive at their contact manifolds (two floor patch
+  contacts at lever `sqrt(r^2 + WHEEL_HALF_WIDTH^2)` plus the internal
+  hub/chassis contact at lever `sqrt((WHEEL_OFFSET_X-CHASSIS_HALF_X)^2 +
+  (|WHEEL_Y_OFFSET|-CHASSIS_HALF_Y+WHEEL_PRELOAD)^2)`, dynamic share
+  `inv_m_wheel/(inv_m_chassis+inv_m_wheel)`, capped at |spin|, grounded
+  only). Mechanism isolated on the child: zeroing
+  `world.rolling_resistance_coeff` raises tick-1 spin 11.152 -> 15.085
+  rad/s (= analytic gain-1.2 closure alone); the engine law predicts
+  3.36 rad/s/tick vs measured 2.94-3.93 over launch ticks 1-4 (3.93 on
+  tick 1). The composite spin state is not a rigid body, so it received
+  none of that damping and its banked spin stayed above the cut release
+  (banked composite without the mirror measured straight 1.1010 =
+  -45.7%).
+  Measured on `tests/composite_ab_probe.c` (child vs composite):
+  straight 2.2604 vs 2.2368 (-1.0%), strafe -3.9991 vs -3.9363 (-1.6%),
+  pivot dyaw_int -4.1331 vs -4.0036 (-3.1%), half-fwd 1.7702 vs 1.7718
+  (+0.1%); final planar speed straight 2.188 vs 2.174, strafe 2.506 vs
+  2.533, half-fwd 1.285 vs 1.308 m/s. Projection variants and scalar
+  gain sweeps without the rolling mirror remain rejected/retired
+  (measured series in `/tmp/opencode/motorfix/`). Verification: MFS
+  gated suite 38/38 (zero XFAIL), standalone `make && make test` pass,
+  MPE quick 137/137, MPE full 416/416 (FULL_EXIT=0), `make everything`
+  exit 0 (2026-12-22). Full-profile find fixed same day: the embedded MFS
+  Makefile now `override`s its required include/ABI/PIC/dep flags so a
+  command-line `CFLAGS=` sanitizer override cannot strip them, and
+  `test_runner.py` cleans embedded MFS objects before/after the
+  ASan/UBSan suite so sanitized and normal objects cannot mix.
+  Embedded twin mirrored; sync check in sync.
 
 ## [OBSERVER-Q] Unfiltered disturbance observation was bang-bang (FIXED 2026-10-14)
 

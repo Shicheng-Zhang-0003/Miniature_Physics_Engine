@@ -70,8 +70,10 @@ Still open:
 - **Deeper WP8 gates** — group-aware move/rotate/mass/dims semantics,
   undo/redo depth/overflow behavior, clipboard/group interactions,
   and refusal/write-on-success contracts beyond `cad_wp8_model`.
-- **`make everything` audit** — not run in this slice; run before treating
-  the slice as release-clean.
+
+Audit 2026-12-22: `make everything` (v16R1/src) completed EXIT=0 (engine,
+mpe-tui, headless suite, build_suite_scalar, 30 legacy + 15 paranoia
+targets, capsule/MFS/MGB/potatoworld ecosystems).
 
 ## 2026-10-24 — F11 honesty fix
 

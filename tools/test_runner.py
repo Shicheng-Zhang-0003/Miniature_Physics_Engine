@@ -522,6 +522,13 @@ class Runner:
         legacy, paranoia = discover_make_targets(MAKEFILE.read_text(encoding="utf-8"))
         return suite_entries, legacy, paranoia
 
+    def embedded_mfs_clean(self, name: str) -> bool:
+        clean, _ = self.command(
+            name, "sanitizers", [MAKE_CMD, "-C", "ecosystem/mfs", "clean"], cwd=SRC_DIR,
+            timeout=120, kind="phase",
+        )
+        return clean.status == "PASS"
+
     def core_suite(self, entries: Sequence[tuple[str, bool]], *, sanitizer: bool = False) -> bool:
         name = "suite-v2-asan-ubsan" if sanitizer else "suite-v2-build"
         print(f"\n--- {'ASan + UBSan ' if sanitizer else ''}canonical C suite ---")
@@ -529,6 +536,12 @@ class Runner:
             self.add(name, "sanitizers", "SKIP", kind="phase", detail="ASan/UBSan not supported on Windows MinGW; skipped")
             return True
         if sanitizer:
+            # The embedded MFS bundle objects are shared with normal builds.
+            # Clean them so every plugin object is really compiled with the
+            # sanitizer flags (make does not track CFLAGS changes), and pair
+            # this with embedded_mfs_clean() after the sanitizer suite.
+            if not self.embedded_mfs_clean("suite-v2-sanitizer-mfs-clean"):
+                return False
             build, _ = self.command(
                 name, "sanitizers", [MAKE_CMD, "build_suite", f"CFLAGS={self.sanitizer_cflags()}"], cwd=SRC_DIR,
                 timeout=900, kind="phase",
@@ -939,6 +952,10 @@ class Runner:
         if self.profile == "full" and not self.test_filter:
             stage_ok = self.core_suite(entries, sanitizer=True)
             okay = stage_ok and okay
+            # Remove the sanitizer-instrumented embedded MFS objects/plugin so
+            # later normal builds cannot reuse them (and vice versa).
+            if not self.embedded_mfs_clean("suite-v2-sanitizer-mfs-clean-after"):
+                okay = False
             stage_ok = self.build_and_run_targets(legacy, "legacy", sanitizer=True)
             okay = stage_ok and okay
             stage_ok = self.build_and_run_targets(paranoia, "paranoia", sanitizer=True)

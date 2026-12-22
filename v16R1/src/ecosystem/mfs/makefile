@@ -73,7 +73,15 @@ endif
 # so the plugin read the bodies array at the wrong stride and robot spawn
 # failed with "no fleet attached". Append-only fields do NOT save you here:
 # the struct SIZE still changes. See readme.md build-invariants.
-CFLAGS = -I$(MPE_SRC) -I$(MFS) -O3 -Wall -Wextra -ffp-contract=off $(MPE_FPIC) -fno-inline -fno-lto -fno-inline-functions-called-once -fvisibility=default \
+# CFLAGS split (2026-12-22): keep the shipped defaults overridable, but
+# append the REQUIRED include/ABI/PIC/dep flags with `override` so a
+# command-line CFLAGS override (test_runner sanitizer/hardened builds pass
+# CFLAGS="$(BASE_CFLAGS) -O1 ...") cannot strip them. Plain `CFLAGS = ...`
+# was replaced wholesale by make on command-line override: the first
+# MFS source needing a rebuild under the sanitizer profile then died with
+# "core/math3d.h: No such file or directory" (2026-12-22 full-profile find).
+CFLAGS ?= -O3 -Wall -Wextra
+override CFLAGS += -I$(MPE_SRC) -I$(MFS) -ffp-contract=off $(MPE_FPIC) -fno-inline -fno-lto -fno-inline-functions-called-once -fvisibility=default \
          -DMPE_MODULE_ABI=2 -DMPE_ECOSYSTEM_ABI=1 -DMPE_GTK4=1 -MMD -MP
 
 include mfs_sources.mk
