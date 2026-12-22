@@ -1963,6 +1963,16 @@ findable with a standalone probe.
 > composite law carries no transmission gain). Composite pivot dyaw
 > parity on composite_ab: -6.9010 -> -4.1845 (child -4.3341);
 > straight/strafe/half-fwd byte-identical (gate w=0 there).
+>
+> DESPOT-2026-12-21 regression + restore: the MOTOR-III landing
+> (9fb1e64) replaced robot.c with a sandbox copy built before this
+> mirror landed, silently reverting it (composite pivot dyaw_int back
+> to -6.9010 vs child -4.1331 after the child's banked-reference
+> landing). Restored from 0fd0a36 and brought in line with the child's
+> halved Ja blend (0.5*w_rot): composite pivot dyaw_int -4.1069 vs
+> child -4.1331 on the rebuilt composite_ab probe; straight/strafe
+> unchanged. Gate: composite_ab probe (measured, not gated) + MFS
+> rack suite 38/38, MPE quick 137/137.
 
 **Not fixed.** Recorded with its diagnosis because the obvious fixes make the
 drivetrain worse, and that is worth more than a bad patch.

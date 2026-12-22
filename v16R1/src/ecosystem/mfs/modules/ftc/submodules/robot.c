@@ -1146,7 +1146,80 @@ static void ftc_robot_drive_composite (physics_world *world, ftc_robot *robot, f
                     float f_eff = (dt > 0.0f && m_eff > 0.0f) ? (m_eff * fabsf (v_slip) / dt) : 0.0f;
                     if (f_eff > f_max) { f_eff = f_max; }
                     if (isfinite (f_eff)) {
-                        vector3 F = vector3_scaling (a_world, (v_slip > 0.0f) ? -f_eff : f_eff);
+                        float fa_s = (v_slip > 0.0f) ? -f_eff : f_eff;
+                        float fr_s = 0.0f;
+                        /* DESPOT-2026-12-21 [MECANUM-PIVOT composite
+                         * mirror, restored]: regime-gated coupled roll
+                         * closure, mirror of the child path in
+                         * drivetrain_mecanum_analytic. Commanded-motion
+                         * gate: w=0 for translation-dominated commands
+                         * (scalar path byte-equivalent), w~1 for pure
+                         * rotate. Coupled gain 1.0 (composite law runs
+                         * no transmission gain by parity design) +
+                         * viscous roll 2.0. Restored after the MOTOR-III
+                         * landing (9fb1e64) accidentally replaced
+                         * robot.c with a pre-mirror sandbox copy: pivot
+                         * dyaw_int had regressed to -6.9010. Now mirrors
+                         * the child's halved Ja blend (0.5*w_rot): pivot
+                         * dyaw_int -4.1069 vs child -4.1331 on the
+                         * composite_ab probe, straight/strafe byte-
+                         * identical to shipped (2026-12-21). */
+                        {
+                            float w_rot = 0.0f;
+                            if (robot -> wheel_count == 4) {
+                                float c0 = robot -> wheel_motors [0].command;
+                                float c1 = robot -> wheel_motors [1].command;
+                                float c2 = robot -> wheel_motors [2].command;
+                                float c3 = robot -> wheel_motors [3].command;
+                                float fwd_c = 0.25f * (c0 + c1 + c2 + c3);
+                                float rot_c = 0.25f * (c1 + c3 - c0 - c2);
+                                float lat_c = 0.25f * (c0 - c1 - c2 + c3);
+                                float denom = fabsf (fwd_c) + fabsf (lat_c) + fabsf (rot_c) + 0.05f;
+                                if (isfinite (denom) && denom > 0.0f) { w_rot = fabsf (rot_c) / denom; }
+                            }
+                            if (w_rot > 0.0f && dt > 0.0f) {
+                                float v_r = vector3_dot (v_full, roll_dir);
+                                float dv_r_motor = -r_run * torque * invI_spin * dt;
+                                if (!isfinite (dv_r_motor)) { dv_r_motor = 0.0f; }
+                                float v_r_slip = v_r + dv_r_motor;
+                                vector3 r_c_g = {0.0f, -r_run, 0.0f};
+                                float g_a = vector3_dot (vector3_cross (r_c_g, a_world), axle_world);
+                                float g_r = vector3_dot (vector3_cross (r_c_g, roll_dir), axle_world);
+                                float ra = vector3_dot (roll_dir, a_world);
+                                float inv_m = 1.0f / m_share;
+                                float maa = inv_m - r_run * invI_spin * g_a * ra;
+                                float mar = -r_run * invI_spin * g_r * ra;
+                                float mra = -r_run * invI_spin * g_a;
+                                float mrr = inv_m - r_run * invI_spin * g_r;
+                                float det = maa * mrr - mar * mra;
+                                if (isfinite (det) && det > 1e-6f && isfinite (v_r_slip) && isfinite (maa) && isfinite (mrr)) {
+                                    float da = -v_slip;
+                                    float dr = -v_r_slip;
+                                    float Ja = (mrr * da - mar * dr) / det;
+                                    float Jr = (-mra * da + maa * dr) / det;
+                                    if (isfinite (Ja) && isfinite (Jr)) {
+                                        float fa_c = Ja / dt;
+                                        float fr_c = Jr / dt;
+                                        fa_s = fa_s + (0.5f * w_rot) * (fa_c - fa_s); /* halved Ja blend: mirrors the child's coupled-Ja lateral-leak fix (drive_directions rot- vx 0.157 -> 0.002), measured 2026-12-21 */
+                                        fr_s = w_rot * fr_c - w_rot * 2.0f * v_r_slip;
+                                    }
+                                }
+                            }
+                        }
+                        {
+                            float tot_sq = fa_s * fa_s + fr_s * fr_s;
+                            if (tot_sq > f_max * f_max && tot_sq > 0.0f) {
+                                float scale = f_max / sqrtf (tot_sq);
+                                fa_s *= scale;
+                                fr_s *= scale;
+                            }
+                        }
+                        if (!isfinite (fa_s)) { fa_s = (v_slip > 0.0f) ? -f_eff : f_eff; fr_s = 0.0f; }
+                        if (!isfinite (fr_s)) { fr_s = 0.0f; }
+                        vector3 F = vector3_scaling (a_world, fa_s);
+                        if (fr_s != 0.0f) {
+                            F = vector3_addition (F, vector3_scaling (roll_dir, fr_s));
+                        }
                         rb_apply_forces_localised (composite, F, patch_pt);
                         composite -> ext_force_this_tick = 1;
                         /* Axle reaction on the spin state: patch force
